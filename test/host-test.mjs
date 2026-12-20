@@ -6,6 +6,7 @@
  */
 
 import { strict as assert } from "node:assert";
+import { resolve as resolvePath } from "node:path";
 import { apply, Config } from "../src/index.js";
 import { localDay, pulseProjectionDefinition, PULSE_STATE_VERSION } from "../src/aggregate.js";
 import { specAdapter } from "../src/quota-adapters/spec-engine.js";
@@ -23,6 +24,10 @@ const noon = (offsetDays) => {
 };
 const today = () => localDay(Date.now());
 const daysAgo = (n) => localDay(noon(-n));
+/** Absolute on every runner OS: a drive-letter literal is not absolute on Linux. */
+const fixtureCwd = (name) => resolvePath("/work", name);
+const demoCwd = fixtureCwd("demo");
+const xCwd = fixtureCwd("x");
 
 /** Build a fresh stubbed harness context; `withSettings` mounts a fake
  *  `settings` service whose user layer is editable through the fake scope,
@@ -279,9 +284,9 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
         return emptyCorpus
         ? []
         : [
-          { header: { id: "live1", createdAt: noon(-1), cwd: "D:\\DSH\\demo" }, live: true, persisted: true },
+          { header: { id: "live1", createdAt: noon(-1), cwd: demoCwd }, live: true, persisted: true },
           { header: { id: "cold1", createdAt: noon(-3), cwd: "/home/x/repo", origin: "subagent", isSeeded: true }, live: false, persisted: true },
-          { header: { id: "broken1", createdAt: noon(-9), cwd: "D:\\DSH\\x", isSeeded: false }, live: false, persisted: true },
+          { header: { id: "broken1", createdAt: noon(-9), cwd: xCwd, isSeeded: false }, live: false, persisted: true },
           { header: { id: "cold2", createdAt: noon(-6), cwd: "/home/x/other", isSeeded: false }, live: false, persisted: true },
         ];
       },
@@ -291,7 +296,7 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
             session: {
               id,
               createdAt: id === "live1" ? noon(-1) : noon(-3),
-              cwd: id === "live1" ? "D:\\DSH\\demo" : "/home/x/repo",
+              cwd: id === "live1" ? demoCwd : "/home/x/repo",
               origin: id === "cold1" ? "subagent" : undefined,
               isSeeded: id === "cold1",
             },
@@ -1465,7 +1470,7 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
   const usage = (input) => ({ inputTokens: input, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
   const flash = { provider: "deepseek-official", model: "deepseek-v4-flash" };
   const pro = { provider: "deepseek-official", model: "deepseek-v4-pro" };
-  const header = { version: 4, id: "fork1", createdAt: noon(-1), cwd: "D:\\DSH\\demo", parentSession: "p0", isSeeded: true, origin: "subagent" };
+  const header = { version: 4, id: "fork1", createdAt: noon(-1), cwd: demoCwd, parentSession: "p0", isSeeded: true, origin: "subagent" };
   const message = (id, source) => ({ id, role: "assistant", content: [], source: { kind: "model", ...source } });
   const assistantMessage = (seq, id, source, input, time) => seqd(seq, { type: "assistant/message", time, data: { usage: usage(input), message: message(id, source), turn: 1, step: 1, stream: [] } });
   const forkLog = [
@@ -2004,7 +2009,7 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
     enteredRead();
     await gate;
     return {
-      session: { id, createdAt: noon(-1), cwd: "D:\\DSH\\demo" },
+      session: { id, createdAt: noon(-1), cwd: demoCwd },
       inheritedEventCount: 0,
       events: [
         { seq: 1, type: "turn/start", time: noon(-1) },

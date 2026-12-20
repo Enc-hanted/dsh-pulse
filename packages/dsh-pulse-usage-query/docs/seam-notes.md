@@ -2,8 +2,8 @@
 
 Research record for the optional `usage_query` tool. Verified against the host snapshot
 `@deepseek-ai` **0.2.1-alpha.5** at
-`C:\Users\Enc\AppData\Local\npm-cache\_npx\ebf017b61addb8bd\node_modules\@deepseek-ai\`
-(≈270 packages; the runtime the user actually runs). Paths below are relative
+`<dsh-install>/node_modules/@deepseek-ai/` (the npx cache of the DSH installation
+under review; ≈270 packages). Paths below are relative
 to that `@deepseek-ai\` directory unless noted.
 
 ## TL;DR

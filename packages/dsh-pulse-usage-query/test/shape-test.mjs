@@ -331,8 +331,8 @@ function walkStrings(value, where) {
 	assert.ok(!shell.includes("webServer"), "registers no HTTP route");
 	const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"));
 	assert.equal(pkg.name, "dsh-pulse-usage-query");
-	assert.equal(pkg.version, "0.1.0");
-	assert.deepEqual(pkg.peerDependencies, { "dsh-pulse": "0.6.1" });
+	assert.equal(pkg.version, "0.1.1");
+	assert.deepEqual(pkg.peerDependencies, { "dsh-pulse": "0.7.0" });
 }
 
 console.log("usage-query shape test: all assertions passed");

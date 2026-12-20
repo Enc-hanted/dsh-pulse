@@ -1,5 +1,9 @@
 import { useState, useEffect, useMemo, useRef, useSyncExternalStore, jsx, jsxs } from "./react.js";
-import { catalogNames, fetchSettings, fill, httpError, loadStats, statsState, subscribeStats } from "./stores.js";
+import { catalogNames } from "./stores/catalog.js";
+import { fetchSettings } from "./stores/settings.js";
+import { fill } from "./i18n.js";
+import { httpError } from "./stores/endpoints.js";
+import { loadStats, statsState, subscribeStats } from "./stores/stats.js";
 import { quotaEntryName } from "./quota.js";
 import { Btn, Input, PillBtn, Seg } from "./adapter.js";
 import { DEFAULT_USD_TO_CNY, buildView, fmtCost, localDay, modelKey, niceMax, quotaMonthlyFee, shiftDay } from "./../view.js";
@@ -487,4 +491,3 @@ import { DEFAULT_USD_TO_CNY, buildView, fmtCost, localDay, modelKey, niceMax, qu
 			] });
 		}
 		//#endregion
-

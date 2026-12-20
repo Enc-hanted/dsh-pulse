@@ -3,31 +3,7 @@
  * day/week/month buckets, filtered totals, per-model splits), the
  * heatmap cells, and the hourly (分时) series behind the day view.
  */
-export declare const EMPTY_TOKENS: () => {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-};
-/** Per-model row: window totals plus the peak/off-peak tier split. */
-export declare const EMPTY_MODEL_ROW: () => {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    peak: {
-        input: number;
-        output: number;
-        cacheRead: number;
-        cacheWrite: number;
-    };
-    offpeak: {
-        input: number;
-        output: number;
-        cacheRead: number;
-        cacheWrite: number;
-    };
-};
+export { EMPTY_TOKENS, EMPTY_MODEL_ROW } from "../pricing/tokens.js";
 export type WindowedRecord = {
     project?: string | null;
     subagent?: boolean;

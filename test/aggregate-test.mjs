@@ -155,10 +155,10 @@ const flatHoursFolded = foldEvents([
 assert.equal(flatHoursFolded.tiersByDay[localDay(bj(10))]["m-flat"].input.peak, 0, "empty hour set: 10:00 Beijing is off-peak");
 assert.equal(flatHoursFolded.tiersByDay[localDay(bj(10))]["m-flat"].input.offpeak, 5);
 // the definition carries its stateVersion (host bumps it on peak-hour changes);
-// 13 folds the auxiliary bills the fold used to miss — compaction usage and
-// timeline call counts — so persisted pre-13 rows re-fold to pick them up
-assert.equal(PULSE_STATE_VERSION, 14);
-assert.equal(pulseProjectionDefinition().stateVersion, 14);
+// 15 stamps every fold with the newest event time (lastAt), so persisted
+// pre-15 rows re-fold once and the session label reads from a real instant
+assert.equal(PULSE_STATE_VERSION, 15);
+assert.equal(pulseProjectionDefinition().stateVersion, 15);
 assert.equal(pulseProjectionDefinition({ stateVersion: 99 }).stateVersion, 99);
 // The official peak windows run Monday–Friday: the same 10:00 Beijing hour is
 // off-peak on a weekend. 2026-08-15 is a Saturday, 2026-08-14 a Friday. A bare
@@ -371,13 +371,16 @@ assert.deepEqual(compView.tiersByDay[auxDay]["zai-coding-cn\u0000glm-5.3-flash"]
 assert.deepEqual(compView.tiersByDay[auxDay]["deepseek-official\u0000deepseek-v4-flash"].input,
   { peak: 331_529, offpeak: 0 }, "the 09:01 compaction sits in the peak hour");
 assert.equal(Object.keys(compView.hoursByDay[auxDay]).length, 2, "compaction lands in the hourly maps too");
-// no usage / no model: the event is skipped whole, state untouched
+// no usage / no model: the event is skipped whole — nothing is counted, and
+// only the lastAt stamp moves (any timed event names the session's latest
+// activity, which is exactly the label fix 15 carries)
 const compUnit = pulseProjectionDefinition();
 const compEmpty = compUnit.init({}, 0);
-assert.equal(compUnit.apply(compEmpty, { type: "compaction/summary", time: bj(12), seq: 1, data: { compactionId: "c3", provider: "p", model: "m" } }), compEmpty,
-  "a compaction without usage counts nothing");
-assert.equal(compUnit.apply(compEmpty, { type: "compaction/summary", time: bj(12), seq: 1, data: { usage: { inputTokens: 5 } } }), compEmpty,
-  "a compaction without a model attributes nowhere");
+const compStamped = compUnit.apply(compEmpty, { type: "compaction/summary", time: bj(12), seq: 1, data: { compactionId: "c3", provider: "p", model: "m" } });
+assert.deepEqual({ ...compStamped, lastAt: compEmpty.lastAt }, compEmpty, "a compaction without usage counts nothing");
+assert.equal(compStamped.lastAt, bj(12), "but the stamp names its instant");
+assert.equal(compUnit.apply(compEmpty, { type: "compaction/summary", time: bj(12), seq: 1, data: { usage: { inputTokens: 5 } } }).lastAt, bj(12),
+  "a compaction without a model attributes nowhere but still stamps");
 // an inherited compaction belongs to the parent, like any inherited event
 const compFork = foldEvents([
   { type: "compaction/summary", time: bj(12), seq: 1, data: { provider: "p", model: "m", usage: { inputTokens: 9 } } },
@@ -498,6 +501,23 @@ const teamState = foldEventsState(teamUnit, [
 assert.equal(teamUnit.apply(teamState, { type: "team/member", time: t1, data: { member: { id: "c1", name: "release-auditor", phase: "done" } } }), teamState,
   "the same member under the same name leaves the state untouched");
 assert.deepEqual(teamUnit.stateSchema.parse(teamState), teamState, "team names survive the state boundary");
+// --- lastAt: the fold stamps the newest event time it has seen ---------------
+// The session list's relative label used to anchor on the FIRST activity
+// day's noon, which made every same-day session share one label and read
+// hours off the real activity. The fold now carries the real instant.
+const stampUnit = pulseProjectionDefinition();
+let stampState = stampUnit.init({}, 0);
+assert.equal(stampState.lastAt, null, "an untouched fold carries no stamp");
+const tEarly = t1 - 60_000;
+stampState = stampUnit.apply(stampState, seqd(0, { type: "session/title", time: tEarly, data: { title: "首" } }));
+assert.equal(stampState.lastAt, tEarly, "the first stamped event sets lastAt");
+stampState = stampUnit.apply(stampState, seqd(1, { type: "assistant/message", time: t1, data: { message: { source: src }, usage: { inputTokens: 5 } } }));
+assert.equal(stampState.lastAt, t1, "a newer event moves the stamp forward");
+stampState = stampUnit.apply(stampState, seqd(2, { type: "step/end", time: tEarly, data: { turn: 1, step: 1 } }));
+assert.equal(stampState.lastAt, t1, "an older event never rewinds the stamp");
+assert.equal(stampUnit.apply(stampState, { type: "step/end", data: { turn: 1, step: 2 } }), stampState,
+  "an event without a usable time leaves the state untouched");
+assert.deepEqual(stampUnit.stateSchema.parse(stampState), stampState, "the stamp survives the state boundary");
 /** The fold STATE behind `foldEvents`' view (the view cuts the internals). */
 function foldEventsState(unit, events) {
   let state = unit.init({}, 0);
@@ -520,6 +540,10 @@ const base = {
 };
 const sliced = sliceRecord(base, daysAgo(7), today());
 assert.equal(sliced.day, localDay(noon(-3)), "first in-window activity anchors the record");
+assert.equal("lastAt" in sliced, false, "no stamp leaves no key behind — the record stays byte-identical");
+const stampedSlice = sliceRecord({ ...base, lastAt: noon(-3) + 3_600_000 }, daysAgo(7), today());
+assert.equal(stampedSlice.lastAt, noon(-3) + 3_600_000, "a real last-activity stamp passes through");
+assert.equal(sliceRecord({ ...base, lastAt: -5 }, daysAgo(7), today()).lastAt, undefined, "a junk stamp drops");
 assert.equal(sliced.byDay[localDay(noon(-3))].input, 5);
 assert.equal(sliced.turnsByDay[localDay(noon(-3))], 1);
 assert.deepEqual(sliced.hoursByDay, {}, "hour maps pass through sliced, empty when absent");
@@ -639,6 +663,39 @@ const capped = timelineEvents([
   { type: "turn/end", time: 30 },
 ]);
 assert.equal(capped.turns[0].preview, "字".repeat(40), "string content capped to 40 code points");
+
+// per-turn deep-dive ledger: step frames, usage, assistant text, tool call pairing
+const deep = timelineEvents([
+  { type: "turn/start", time: 100, data: { turn: 1 } },
+  { type: "user/message", time: 110, data: { content: [{ type: "text", text: "请修\n这个 bug" }] } },
+  { type: "step/start", time: 120, data: { turn: 1, step: 1 } },
+  { type: "assistant/message", time: 130, data: { turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 1 }, message: { source: { provider: "p", model: "m" }, content: [{ type: "text", text: "我来看看" }] } } },
+  { type: "tool/call", time: 140, data: { turn: 1, step: 1, callId: "c1", name: "read", arguments: '{"file":"a"}' } },
+  { type: "tool/result", time: 160, data: { turn: 1, step: 1, message: { toolCallId: "c1", isError: false, content: [{ type: "text", text: "abc" }] } } },
+  { type: "step/end", time: 170, data: { turn: 1, step: 1 } },
+  { type: "step/start", time: 180, data: { turn: 1, step: 2 } },
+  { type: "assistant/message", time: 190, data: { turn: 1, step: 2, usage: { inputTokens: 3, outputTokens: 4 }, message: { source: { provider: "p", model: "m" }, content: [{ type: "text", text: "完成" }] } } },
+  { type: "step/end", time: 200, data: { turn: 1, step: 2 } },
+  { type: "turn/end", time: 300, data: { turn: 1 } },
+]);
+const dd = deep.turnDetails[0];
+assert.equal(dd.index, 1);
+assert.equal(dd.prompt, "请修\n这个 bug", "the full opening prompt survives; preview stays capped separately");
+assert.equal(dd.steps.length, 2, "one step record per model request");
+assert.deepEqual(dd.steps[0].tokens, { input: 10, output: 5, cacheRead: 2, cacheWrite: 1 }, "step token split");
+assert.equal(dd.steps[0].durationMs, 50, "step duration from its frame");
+assert.equal(dd.steps[0].text, "我来看看", "assistant text excerpt");
+assert.equal(dd.steps[0].model, "m");
+assert.equal(dd.steps[1].tokens.input, 3);
+assert.equal(dd.toolCalls.length, 1);
+assert.equal(dd.toolCalls[0].name, "read");
+assert.equal(dd.toolCalls[0].step, 1);
+assert.equal(dd.toolCalls[0].durationMs, 20, "tool call duration from call↔result pair");
+assert.equal(dd.toolCalls[0].isError, false);
+assert.equal(dd.toolCalls[0].resultChars, 3);
+assert.equal(timelineEvents([
+  { seq: 0, type: "turn/start", time: 1 }, { seq: 1, type: "step/start", time: 2, data: { turn: 1, step: 1 } }, { seq: 2, type: "turn/end", time: 3 },
+], { inheritedEventCount: 2 }).turnDetails.length, 0, "inherited turn details stay out");
 
 // F2: the fold carries the session title (last session/title wins, blank ignored)
 const titled = foldEvents([

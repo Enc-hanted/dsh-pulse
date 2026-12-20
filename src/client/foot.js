@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, jsx, jsxs } from "./react.js";
 import { Btn, createPortal, primitives } from "./adapter.js";
-import { PAYLOAD_CACHE_MS, STATS_POLL_MS, fetchStatsPayload, fill, loadStats, payloadCache, statsState, subscribeDataChanged, subscribeStats } from "./stores.js";
-import { FOOT_WARN_PCT, fmtTokens, moneyParts, quotaMoney, quotaMonthlyFee } from "../view.js";
+import { PAYLOAD_CACHE_MS, STATS_POLL_MS, fetchStatsPayload, loadStats, payloadCache, statsState, subscribeStats } from "./stores/stats.js";
+import { fill } from "./i18n.js";
+import { subscribeDataChanged } from "./stores/data-changed.js";
+import { FOOT_WARN_PCT, fmtTokens, moneyParts, quotaLeadWindow, quotaMoney, quotaMonthlyFee } from "../view.js";
 import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	//#region quick-display faces
 	/** The footer's own 7-day window read — the store's freshness contract
@@ -67,9 +69,9 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	 *  icon (≥80% reads in the warn color), the official balance wears the
 	 *  peak sun / off-peak moon, and a flat or unanswered source keeps the
 	 *  data mark. The rail shows the same glyph alone. */
-		export function FootGlyph({ source, peak, size = 16 }) {
+		export function FootGlyph({ source, peak, size = 16, leadPct = undefined }) {
 			if (source?.kind === "quota") {
-				const pct = source.entry?.windows?.[0]?.usedPct;
+				const pct = leadPct === undefined ? (quotaLeadWindow(source.entry)?.usedPct ?? null) : leadPct;
 				if (pct === null || pct === undefined) return jsx(primitives.IconDataOutline16, { size });
 				const circ = 2 * Math.PI * 6;
 				const fillArc = (Math.max(0, Math.min(100, pct)) / 100) * circ;
@@ -103,14 +105,18 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	}
 
 	/** The value segment beside the glyph: balance money through the single
-	 *  money exit, or the primary window's percentage; null = nothing to say. */
-	export function footValueText(source) {
+	 *  money exit, or the lead (most-used) quota window's percentage; null =
+	 *  nothing to say. With `t`, the quota form names its window — after a
+	 *  switch to the weekly window a bare number would not say which one. */
+	export function footValueText(source, leadWindow = null, t = null) {
 		if (source?.kind === "official") {
 			return source.balance?.ok === true ? quotaMoney(source.balance.total ?? 0, source.balance.currency) : null;
 		}
 		if (source?.kind === "quota" && source.entry !== null && source.entry !== undefined) {
-			const pct = source.entry.windows?.[0]?.usedPct;
-			return pct === null || pct === undefined ? null : `${Math.round(pct)}%`;
+			const win = leadWindow ?? quotaLeadWindow(source.entry);
+			const pct = win?.usedPct;
+			if (pct === null || pct === undefined) return null;
+			return t !== null ? `${quotaWindowLabel(win.id, t)} ${Math.round(pct)}%` : `${Math.round(pct)}%`;
 		}
 		return null;
 	}
@@ -176,10 +182,10 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	 *  keyboard-opened tip (`takeFocus`, focus-visible only) hands focus to
 	 *  the action row so 「不再提示」 is one Tab away instead of a walk
 	 *  across the whole document. */
-	export function FootTip({ source, peak, todayTok, todaySplit, hint, t, onPickSource, onDismissHint, takeFocus = false }) {
+	export function FootTip({ source, peak, todayTok, todaySplit, hint, t, onPickSource, onDismissHint, takeFocus = false, leadWindow = null, alertWindow = null, onDismissAlert = null }) {
 		const tipNow = Date.now();
-		const lead = footValueText(source);
-		const leadPct = source?.kind === "quota" ? source.entry?.windows?.[0]?.usedPct : null;
+		const lead = footValueText(source, leadWindow, t);
+		const leadPct = source?.kind === "quota" ? (leadWindow?.usedPct ?? null) : null;
 		const leadName = source === null || source === undefined ? t("footNoSource")
 			: source.kind === "official" ? t("balanceTitle")
 			: source.entry !== null && source.entry !== undefined ? quotaEntryName(source.entry) : source.route;
@@ -222,7 +228,7 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 		] }));
 		return jsxs("div", { className: "dp_footTip", children: [
 			jsxs("div", { className: "dp_footTipHead", children: [
-				jsx(FootGlyph, { source, peak, size: 18 }),
+				jsx(FootGlyph, { source, peak, size: 18, leadPct }),
 				jsx("span", { className: "dp_footTipName", children: leadName }),
 				lead !== null ? jsx("span", { className: `dp_footTipLead${footPctClass(leadPct)}`, children: lead }) : null,
 			] }),
@@ -236,6 +242,12 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 				jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn",
 					onClick: (e) => { e.stopPropagation(); onDismissHint?.(); },
 					children: t("footHintDismiss") }),
+			] }) : null,
+			alertWindow !== null && alertWindow !== undefined ? jsxs("div", { className: "dp_footTipActions", children: [
+				jsx("div", { className: "dp_footNote dp_footHintLine", children: fill(t("footAlertLine"), { win: quotaWindowLabel(alertWindow.id, t), p: Math.round(alertWindow.usedPct ?? 0) }) }),
+				jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn",
+					onClick: (e) => { e.stopPropagation(); onDismissAlert?.(); },
+					children: t("footAlertAck") }),
 			] }) : null,
 		] });
 	}

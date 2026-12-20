@@ -1,5 +1,7 @@
 import { useState, useEffect, jsx, jsxs } from "./react.js";
-import { fetchSettings, fill, payloadError, useQuota, writeSettings } from "./stores.js";
+import { fetchSettings, writeSettings } from "./stores/settings.js";
+import { fill } from "./i18n.js";
+import { payloadError, useQuota } from "./stores/endpoints.js";
 import { quotaWindowLabel } from "./quota.js";
 import { Btn, Input, Seg, Tag } from "./adapter.js";
 import { isOfficialProvider } from "./../view.js";

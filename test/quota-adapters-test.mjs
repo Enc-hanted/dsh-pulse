@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { PROVIDER_SPECS } from "../src/pricing-facts.js";
+import { PROVIDER_SPECS } from "../src/pricing/facts.js";
 import { parseSpec, specAdapter } from "../src/quota-adapters/spec-engine.js";
 import { validateProviderSpec } from "../src/pricing/card-schema.js";
 

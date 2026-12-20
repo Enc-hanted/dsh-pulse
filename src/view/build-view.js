@@ -4,13 +4,15 @@
  * heatmap cells, and the hourly (分时) series behind the day view.
  */
 
-import { bucketOf, modelFilterSet, monthKey, rangeKeys, splitModelKey } from "./keys.js";
-import { keyMatchesFilter } from "./routes.js";
-import { AUX_MODEL_KEY, AUX_PRICE_AS, AUX_SHAPE, addDayModel, addTokens, auxDayUsage, auxShapeOf } from "./aux-calls.js";
-import { DEFAULT_USD_TO_CNY, cacheHitRateOf, epochRulesOn, monthlySetOf, priceTier, resolveRates, ruleFor, tierSide } from "./pricing-engine.js";
+import { bucketOf, modelFilterSet, monthKey, rangeKeys, splitModelKey } from "../pricing/keys.js";
+import { keyMatchesFilter } from "../pricing/model-routes.js";
+import { AUX_MODEL_KEY, AUX_PRICE_AS, AUX_SHAPE, addDayModel, auxDayUsage, auxShapeOf } from "../pricing/aux-calls.js";
+import { EMPTY_MODEL_ROW, EMPTY_TOKENS, addTokens } from "../pricing/tokens.js";
+import { DEFAULT_USD_TO_CNY, cacheHitRateOf, epochRulesOn, monthlySetOf, priceTier, resolveRates, ruleFor, tierSide } from "../pricing/engine.js";
 import { quotaDayStart } from "./quota-estimates.js";
-import { BEIJING_OFFSET_MS, PEAK_HOURS } from "../pricing-facts.js";
-import { isOffPeakDay } from "./official-pricing.js";
+import { priceRow } from "./window-pricing.js";
+import { BEIJING_OFFSET_MS, PEAK_HOURS } from "../pricing/facts.js";
+import { isOffPeakDay } from "../pricing/official.js";
 
 /** Accumulate one model's day tokens into a bucket row of the per-day
  *  per-model matrix (`modelBuckets` inside {@link buildView}). The row keeps
@@ -22,13 +24,9 @@ function addModelBucket(dayMatrix, modelName, tokens, tier) {
   dayMatrix.set(modelName, acc);
 }
 
-// Official-pricing subsystem — lives in src/view/official-pricing.js; the
-// facade re-exports every name so existing imports are untouched.
-
-export const EMPTY_TOKENS = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-
-/** Per-model row: window totals plus the peak/off-peak tier split. */
-export const EMPTY_MODEL_ROW = () => ({ ...EMPTY_TOKENS(), peak: EMPTY_TOKENS(), offpeak: EMPTY_TOKENS() });
+// The token-bucket primitives (`EMPTY_TOKENS`, `EMPTY_MODEL_ROW`) live in
+// view/tokens.js; re-exported here so existing imports are untouched.
+export { EMPTY_TOKENS, EMPTY_MODEL_ROW } from "../pricing/tokens.js";
 
 /**
  * One windowed session record as served by `/pulse/stats` (a `sliceRecord`
@@ -106,55 +104,57 @@ export function buildView(sessions, { granularity = "day", from, to, project = "
   const bucketCosts = keys.map((key) => ({ key, peak: 0, offpeak: 0, byModel: new Map(), unpriced: { input: 0, output: 0 } }));
   const costAcc = { configured: false, total: 0, converted: 0, unpriced: { input: 0, output: 0 }, unpricedBy: new Map() };
   /** Price one (day, model) token bucket under that day's schedule.
-   *  Weekends and Chinese public holidays flatten to off-peak for
-   *  weekday-only rules — the official windows bill those days entirely
-   *  off-peak. Accumulates into the chip cost and the day's bucket cost;
+   *  The per-row math lives in the shared window-pricing core (`priceRow`)
+   *  — the same function the TUI's `viewSlice` calls. `flattenOffPeakDay`
+   *  keeps this face's defensive flat-off re-derivation (weekends and
+   *  Chinese public holidays bill weekday-only rules entirely off-peak);
    *  `priceAs` redirects the rate lookup only (the row keeps its own id). */
   const addDayCost = (idx, day, modelName, tokens, tier, priceAs = modelName) => {
     // The ROW's identity is the model the tokens belong to (`modelName`); the
     // RATE lookup may be redirected (`priceAs` — the aux pseudo-model bills at
     // a real model's rates). Keeping the two apart is what lets the chart
     // colour and label a segment by the model it actually is.
-    const owned = splitModelKey(modelName);
-    const bare = owned.model;
-    const provider = owned.provider;
-    const priceProvider = splitModelKey(priceAs).provider;
-    if (monthlySet.has(priceProvider)) { costAcc.configured = true; return; }
-    const rule = ruleFor(rulesOn(day), priceAs);
     const dayBucket = bucketCosts[idx];
-    if (rule === undefined) {
-      const inputSide = (tokens.input || 0) + (tokens.cacheRead || 0) + (tokens.cacheWrite || 0);
-      costAcc.unpriced.input += inputSide;
-      costAcc.unpriced.output += tokens.output || 0;
+    const hasTier = tier !== null && tier !== undefined;
+    const row = {
+      key: modelName,
+      input: tokens.input, output: tokens.output, cacheRead: tokens.cacheRead, cacheWrite: tokens.cacheWrite,
+      offpeak: hasTier ? tierSide(tier, "offpeak") : undefined,
+      peak: hasTier ? tierSide(tier, "peak") : undefined,
+    };
+    const res = priceRow(row, day, rulesOn(day), {
+      fx, monthlySet, flattenOffPeakDay: true, priceAs,
+    });
+    if (res.state === "monthly") {
+      // Flat subscription: configured, zero marginal, and — as before — no
+      // day-bucket byModel row at all.
+      costAcc.configured = true;
+      return;
+    }
+    if (res.state === "unpriced") {
+      costAcc.unpriced.input += res.unpriced.input;
+      costAcc.unpriced.output += res.unpriced.output;
       // WHICH id has no rate: the billing key is what the user can go and
       // price (`priceAs` may be a real model id for an estimate row), so the
       // note can name it instead of leaving a bare token count.
-      const missing = costAcc.unpricedBy.get(priceAs) ?? { key: priceAs, provider: priceProvider, model: splitModelKey(priceAs).model, input: 0, output: 0 };
-      missing.input += inputSide;
-      missing.output += tokens.output || 0;
+      const missing = costAcc.unpricedBy.get(priceAs) ?? { key: priceAs, provider: res.unpriced.provider, model: res.unpriced.model, input: 0, output: 0 };
+      missing.input += res.unpriced.input;
+      missing.output += res.unpriced.output;
       costAcc.unpricedBy.set(priceAs, missing);
       if (dayBucket !== undefined) {
-        dayBucket.unpriced.input += inputSide;
-        dayBucket.unpriced.output += tokens.output || 0;
+        dayBucket.unpriced.input += res.unpriced.input;
+        dayBucket.unpriced.output += res.unpriced.output;
       }
       return;
     }
     costAcc.configured = true;
-    const rates = resolveRates(rule);
-    const conv = rule.currency === "USD" ? usdToCny : 1;
-    const flatOff = rule.weekdaysOnly !== false && isOffPeakDay(day);
-    const offSide = flatOff || tier === null || tier === undefined ? tokens : tierSide(tier, "offpeak");
-    const peakSide = flatOff || tier === null || tier === undefined ? EMPTY_TOKENS() : tierSide(tier, "peak");
-    const offPart = priceTier(offSide, rates, "offpeak");
-    const peakPart = priceTier(peakSide, rates, "peak");
-    const cny = (offPart + peakPart) * conv;
-    costAcc.total += cny;
-    if (conv !== 1) costAcc.converted += cny;
+    costAcc.total += res.cny;
+    if (res.converted !== 0) costAcc.converted += res.cny;
     if (dayBucket === undefined) return;
-    dayBucket.peak += peakPart * conv;
-    dayBucket.offpeak += offPart * conv;
-    const bm = dayBucket.byModel.get(modelName) ?? { model: bare, provider, priceAs, cost: 0 };
-    bm.cost += cny;
+    dayBucket.peak += res.peakCny;
+    dayBucket.offpeak += res.offpeakCny;
+    const bm = dayBucket.byModel.get(modelName) ?? { model: res.model, provider: res.provider, priceAs, cost: 0 };
+    bm.cost += res.cny;
     dayBucket.byModel.set(modelName, bm);
   };
   /** Window totals; `cacheHitRate` is derived right after the fold loop.

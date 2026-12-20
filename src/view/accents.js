@@ -5,9 +5,9 @@
  * name, so no importer changed. Sibling imports are horizontal only —
  * keys/routes/aux-calls carry no back-edge here.
  */
-import { modelKey, splitModelKey } from "./keys.js";
-import { rollupKeyOf } from "./routes.js";
-import { AUX_MODEL_KEY } from "./aux-calls.js";
+import { modelKey, splitModelKey } from "../pricing/keys.js";
+import { rollupKeyOf } from "../pricing/model-routes.js";
+import { AUX_MODEL_KEY } from "../pricing/aux-calls.js";
 
 // --- per-model accent colors (deterministic across surfaces) -------------------
 
@@ -350,4 +350,3 @@ export function accentEntryOf(map, provider, model) {
   if (rolled !== undefined) return rolled;
   return map.get(id) ?? map.get(modelKey("", id));
 }
-

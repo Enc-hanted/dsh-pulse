@@ -13,8 +13,9 @@ node_modules/
 .playwright-mcp/
 .smoke-tui/
 
-# author-local working area: process docs, canvas harness, real-usage fixture data
+# author-local working area: process docs, canvas harness, real-usage fixture data, review notes
 /archive/
+/.review/
 /v4-canvas.html
 /scripts/build-canvas-demo.mjs
 /scripts/shoot-canvas-matrix.mjs

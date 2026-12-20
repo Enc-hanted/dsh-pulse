@@ -1,5 +1,9 @@
 import { useState, useEffect, jsx, jsxs } from "./react.js";
-import { THEMES, clearViewSnapshot, fetchSettings, fill, invalidateSettings, loadPanels, loadStats, markExplicitClose, payloadCache, savePanels, setTheme, statsState, subscribePanels, useQuota, writeSettings } from "./stores.js";
+import { THEMES, clearViewSnapshot, loadPanels, markExplicitClose, savePanels, setTheme, subscribePanels } from "./stores/preferences.js";
+import { fetchSettings, invalidateSettings, writeSettings } from "./stores/settings.js";
+import { fill } from "./i18n.js";
+		import { invalidatePricingAndReload } from "./stores/stats.js";
+import { useQuota } from "./stores/endpoints.js";
 import { quotaWindowLabel } from "./quota.js";
 import { Checkbox, Input, Seg } from "./adapter.js";
 import { DEFAULT_USD_TO_CNY } from "./../view.js";
@@ -254,10 +258,7 @@ export { compareVersions, PulseAboutPanel, PulseCardPanel, QuotaQueryPanel };
 						setCurrency((s) => ({ ...s, saving: false, saved: true, ...clean, baseline: clean, error: null }));
 						// The dashboard's cached payload prices with the old
 						// rules/rate — drop it and reload the current window.
-						if (statsState.key !== null) {
-							payloadCache.delete(statsState.key);
-							loadStats(statsState.from, statsState.to);
-						}
+						invalidatePricingAndReload();
 					})
 					.catch((error) => setCurrency((s) => ({ ...s, saving: false, error: fill(t("setFailed"), { err: String(error?.message ?? error) }) })));
 			};
@@ -383,4 +384,3 @@ export { compareVersions, PulseAboutPanel, PulseCardPanel, QuotaQueryPanel };
 			] });
 		}
 		//#endregion
-

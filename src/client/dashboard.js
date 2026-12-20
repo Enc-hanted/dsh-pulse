@@ -1,13 +1,49 @@
 import { useState, useEffect, useMemo, useRef, useSyncExternalStore, jsx, jsxs } from "./react.js";
-import { COST_STACK_STORAGE, RANGE_PRESETS, TREND_STACK_STORAGE, UNPRICED_HINT_TOKENS, catalogNames, consumeExplicitClose, currentMainSessionId, dataChangedBus, dataChangedSnapshot, fill, fmtClock, fmtTokens, httpError, loadCostStack, loadPanels, loadSeen, loadTheme, loadTrendStack, loadViewSnapshot, onSessionsReady, saveSeen, saveViewSnapshot, sessionsRetainSample, sessionsSourceInfo, setTheme, subscribeDataChanged, subscribeTheme, useBalance, useCatalog, useEscape, usePulseStats, useQuota } from "./stores.js";
-import { BucketChart, BucketXLabels, CostTrendPanel, HeatmapChart, HourlyChart, HourlyCostChart, ModelBars, ProjectTable, ReconTable, SessionsPanel, accentOf, focusProjectLabel } from "./charts.js";
+import { COST_STACK_STORAGE, loadCostStack, loadPanels, loadSeen, loadTheme, loadTrendStack, loadViewSnapshot, saveSeen, saveViewSnapshot, setTheme, subscribeTheme, consumeExplicitClose } from "./stores/preferences.js";
+import { RANGE_PRESETS, UNPRICED_HINT_TOKENS, usePulseStats, useStatsProgress } from "./stores/stats.js";
+import { catalogNames, useCatalog } from "./stores/catalog.js";
+import { currentMainSessionId, onSessionsReady, sessionsRetainSample, sessionsSourceInfo } from "./stores/sessions-bridge.js";
+import { dataChangedBus, dataChangedSnapshot, subscribeDataChanged } from "./stores/data-changed.js";
+import { fill } from "./i18n.js";
+import { fmtClock, fmtTokens } from "./stores/format.js";
+import { httpError, useBalance, useQuota } from "./stores/endpoints.js";
+import { useEscape } from "./stores/escape.js";
+import { BucketChart, BucketXLabels, CostTrendPanel, HeatmapChart, HourlyChart, HourlyCostChart, ModelBars, ProjectTable, ReconTable, SessionsPanel } from "./charts.js";
+import { accentOf, focusProjectLabel } from "./stats-utils.js";
+import { openUsageView } from "./session-open.js";
 import { HeroCard } from "./heroCard.js";
 import { Toolbar } from "./toolbar.js";
 import { QuotaPanel } from "./quota.js";
 import { exportDailyCsv } from "./csv.js";
 import { Btn, Input, Seg, primitives } from "./adapter.js";
+import { PulseProgress, progressText } from "./pulse-progress.js";
 import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, costSeries, daysBetween, hourlyCostSeries, moneyCny, hourlySeries, isOfficialProvider, localDay, modelAccentMap, modelKey, moneyParts, reconcileSeries, rollupModelFamilies, sessionGroups, shiftDay, splitModelKey, statsFingerprint } from "./../view.js";
 		//#region dashboard
+
+		/** Progress is isolated behind these two small subscribers: real fold
+		 *  updates re-render the status strip, not the (potentially heavy)
+		 *  dashboard behind it. */
+		function DashboardInitialStatus({ progressKey, t }) {
+			const progress = useStatsProgress(progressKey);
+			const detail = progress !== null ? progressText(progress, t, "") : "";
+			return jsx("div", { className: "dp_emptyChart", children: jsxs("div", { className: "dp_skeletonStatus", children: [
+				jsx("span", { children: t("loading") }),
+				jsx(PulseProgress, { progress, t, label: detail !== "" ? detail : t("loading") }),
+				detail !== "" && jsx("span", { className: "dp_uvLoadingProgress", children: detail }),
+			] }) });
+		}
+
+		function DashboardStaleStatus({ progressKey, t, mode, rangeLabel, onRetry }) {
+			const progress = useStatsProgress(progressKey);
+			const text = fill(t(mode === "error" ? "staleError" : "loadingWindow"), { w: rangeLabel });
+			const detail = mode !== "error" && progress !== null ? progressText(progress, t, "") : "";
+			return jsxs("div", { className: `dp_staleBar${mode === "error" ? " dp_staleErr" : ""}`, role: "status", children: [
+				jsx("span", { children: detail !== "" ? `${text} · ${detail}` : text }),
+				mode === "error"
+					? jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn", onClick: onRetry, children: t("retry") })
+					: jsx(PulseProgress, { progress, t, label: detail !== "" ? `${text} · ${detail}` : text }),
+			] });
+		}
 		/** Monthly budget panel: a CNY budget input with a progress bar, the
 		 *  month-to-date estimated spend (its own stats fetch over the month
 		 *  window, priced through the payload's own rules — the dashboard's
@@ -392,21 +428,19 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 			useEscape(expandX !== null, () => { suspendRef.current.add("expandX"); setExpandX(null); }, { capture: true, consume: true, target: "window" });
 			/** 卡片热区的开与关都是真实操作：解除挂起。 */
 			const openExpandX = (x) => { suspendRef.current.delete("expandX"); setExpandX((cur) => (cur === x ? null : x)); };
-			/** 走势/费用钻取的回报：数字 = 钻入（解除挂起）；收起按来源区分
-			 *  ——Esc 触发的挂起该字段，点击触发的不挂起。 */
-			const onTrendDrill = (value, viaEscape = false) => {
-				if (typeof value === "number") suspendRef.current.delete("trendDrilled");
-				else if (viaEscape) suspendRef.current.add("trendDrilled");
-				setTrendDrilled(value);
-			};
-			const onCostDrill = (value, viaEscape = false) => {
-				if (typeof value === "number") suspendRef.current.delete("costDrilled");
-				else if (viaEscape) suspendRef.current.add("costDrilled");
-				setCostDrilled(value);
-			};
 			/** Same report-back for the cost trend's day drill (hides the day
 			 *  labels while a single day's cost breakdown is open). */
 			const [costDrilled, setCostDrilled] = useState(() => (typeof snapshot?.costDrilled === "number" ? snapshot.costDrilled : false));
+			/** 走势/费用钻取的回报（两个面板同构，收成一个局部助手）：数字 =
+			 *  钻入（解除挂起）；收起按来源区分——Esc 触发的挂起该字段，点击
+			 *  触发的不挂起。 */
+			const onDrillReport = (field, set) => (value, viaEscape = false) => {
+				if (typeof value === "number") suspendRef.current.delete(field);
+				else if (viaEscape) suspendRef.current.add(field);
+				set(value);
+			};
+			const onTrendDrill = onDrillReport("trendDrilled", setTrendDrilled);
+			const onCostDrill = onDrillReport("costDrilled", setCostDrilled);
 			/** Cost-trend stack dimension: peak/off-peak billing tiers (default)
 			 *  or per-model costs. */
 			const [costStack, setCostStack] = useState(loadCostStack);
@@ -440,6 +474,7 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 				|| (rangeKey === "custom" && daysBetween(range.from, range.to) > 60);
 
 			const stats = usePulseStats(range.from, range.to);
+			const progressKey = `${range.from}:${range.to}`;
 			const data = stats.data;
 			/** Official balance rides its own endpoint (network-bound, cached
 			 *  server-side) so the stats payload stays local and fast. */
@@ -463,10 +498,24 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 						baseline: fmtTokens(spike.baseline ?? 0), ratio: String(spike.ratio ?? "?"),
 					}));
 				}
+				const loopGroups = new Map();
 				for (const loop of Array.isArray(block.loops) ? block.loops : []) {
+					const key = `${String(loop.sessionId ?? "")}\u0000${String(loop.day ?? "")}`;
+					let group = loopGroups.get(key);
+					if (group === undefined) {
+						group = {
+							day: String(loop.day ?? "?"), title: String(loop.title ?? loop.sessionId ?? "?"),
+							dayTokens: Number(loop.dayTokens ?? 0), medianDayTokens: Number(loop.medianDayTokens ?? 0), calls: [],
+						};
+						loopGroups.set(key, group);
+					}
+					group.calls.push(fill(t("anomalyCall"), { tool: String(loop.tool ?? "?"), n: String(loop.count ?? "?") }));
+				}
+				for (const group of loopGroups.values()) {
+					const ratio = group.medianDayTokens > 0 ? Math.round((group.dayTokens / group.medianDayTokens) * 10) / 10 : "?";
 					lines.push(fill(t("anomalyLoop"), {
-						day: String(loop.day ?? "?"), tool: String(loop.tool ?? "?"),
-						n: String(loop.count ?? "?"), tokens: fmtTokens(loop.dayTokens ?? 0),
+						day: group.day, title: group.title, tools: group.calls.join("、"),
+						tokens: fmtTokens(group.dayTokens), median: fmtTokens(group.medianDayTokens), ratio: String(ratio),
 					}));
 				}
 				return lines.length === 0 ? null : lines;
@@ -756,12 +805,9 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 				"aria-busy": switching ? true : undefined,
 			};
 			const staleBar = switching || switchFailed
-				? jsxs("div", { className: `dp_staleBar${switchFailed ? " dp_staleErr" : ""}`, role: "status", children: [
-					jsx("span", { children: fill(t(switchFailed ? "staleError" : "loadingWindow"), { w: rangeLabel }) }),
-					switchFailed
-						? jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn", onClick: () => stats.reload(), children: t("retry") })
-						: jsx("span", { className: "dp_staleTrack", "aria-hidden": true }),
-				] })
+				? jsx(DashboardStaleStatus, {
+					progressKey, t, mode: switchFailed ? "error" : "loading", rangeLabel, onRetry: () => stats.reload(),
+				})
 				: null;
 			/** 聚焦提示：自动聚焦刚生效时的一行说明 + 一键「查看全部」——
 			 *  启发式说出来才算帮忙。用户动过筛选（setProjectUser）即消失。 */
@@ -791,7 +837,7 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 					view !== null
 						? jsx(Toolbar, { rangeKey, setRangeKey, custom, setCustom, project, setProject: setProjectUser, knownProjects: view.knownProjects, models, onModelToggle: toggleModel, onModelClear: clearModels, knownModels: view.knownModels, names, t, filterSlot: renderPanelsSlot })
 						: jsx("div", { className: "dp_skeleton dp_skeletonShort" }),
-					jsx("div", { className: "dp_skeleton", children: jsx("div", { className: "dp_emptyChart", children: jsx("span", { children: t("loading") }) }) }),
+					jsx("div", { className: "dp_skeleton", children: jsx(DashboardInitialStatus, { progressKey, t }) }),
 				] });
 			}
 			if (view === null) return null;
@@ -1105,18 +1151,20 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 				] })),
 				dimWrap(panels.sessions !== false && project !== "" && jsxs("div", { children: [
 					jsxs("div", { className: "dp_panelTitle", children: [
-						jsx("span", { children: t("projectDetailTitle") }),
+						jsx("span", { children: t("sessionEntryTitle") }),
 						jsx("button", { type: "button", className: "dp_setLink dp_setLinkEnd", onClick: () => setProjectUser(""), children: `← ${t("back")}` }),
 					] }),
 					jsx(SessionsPanel, {
 						groups: sessionGroupsData.filter((g) => g.project === project), costEnabled, pricing: data.pricing, fx: data.fx,
 						monthly: data.monthly, models, auxShape: calib.shape, catalog, names, t,
 						focusSessionId: focusSession === null ? null : focusSession.id,
+						onOpenUsage: openUsageView,
 					}),
 				] })),
-				/** 异常观测：纯数字行（燃速倍数、工具循环计数），无可报时整节退场。 */
+				/** 用量观察：自动统计线索（判据 + 数字），无可报时整节退场。 */
 				dimWrap(panels.anomaly !== false && anomalyLines !== null && jsxs("div", { children: [
 					jsx("div", { className: "dp_panelTitle", children: t("anomalyTitle") }),
+					jsx("div", { className: "dp_balanceSub", children: t("anomalyHint") }),
 					jsxs("div", { children: anomalyLines.map((line, index) =>
 						jsx("div", { className: "dp_balanceSub", children: line }, index)) }),
 				] })),

@@ -19,7 +19,7 @@ Node ≥ 22.19.
 
 ```bash
 npm ci              # lockfile is tracked; reproduces the audited tree
-npm test            # build first, then all twelve suites in series
+npm test            # build first, then all fourteen suites in series
 npm run typecheck   # the checkJs pass CI gates on (noEmit)
 npm run build       # esbuild rebuilds lib/client.js (entry src/client/main.js)
 npm run build:types # tsc generates types/ from JSDoc (declaration-only)
@@ -45,6 +45,8 @@ When a dashboard number looks wrong, reconcile: `node scripts/reconcile.mjs --da
 | `test/golden-test.mjs` | TUI/web consistency: the same fixture through `viewSlice` and `buildView` must yield the same tokens and money |
 | `test/style-test.mjs` | the CSS/JSX class lock (both directions) + locale/copy discipline (banned advisory words on `anomaly.*`) |
 | `test/manifest-test.mjs` | version stamp agreement, one `/` menu row, no host patch, seat ledger, locale/icon contract, seams must be peers, no tests in the published file list |
+| `test/layering-test.mjs` | module dependency directions, known-cycle debt that may only shrink, pinned public exports |
+| `test/client-stores-test.mjs` | characterization tests for shared client stores: theme, width, panels, overlay, payload cache, progress stream, errors and invalidation |
 
 CI (`.github/workflows/test.yml`) runs `npm ci → npm run typecheck → npm test` on ubuntu-latest and windows-latest (Node 22.19).
 
@@ -53,23 +55,24 @@ CI (`.github/workflows/test.yml`) runs `npm ci → npm run typecheck → npm tes
 ```
 src/index.js          host plugin: projection unit, HTTP routes, settings, startup seam log
 src/aggregate.js      the fold: session logs → per-session records → pulseUsage state
-src/view/             pure derived data: build-view, pricing engine, reconciliation, quota estimates, anomaly
-src/pricing/          data card ratecard.json + validation card-schema.js + diff/pull card.js + storage store.js + HTTP routes routes.js + service index.js
-src/pricing-facts.js  runtime derive of the card's facts (schedules, peak hours, holidays, per-call fees)
+src/view/             pure derived data: build-view, reconciliation, quota estimates, anomaly
+src/pricing/          the pricing domain: pure domain facts.js / engine.js / official.js / keys.js / model-routes.js / tokens.js / aux-calls.js + data card ratecard.json + validation card-schema.js + diff/pull card.js + storage store.js + HTTP routes routes.js + service index.js
 src/quota-adapters/   quota SPI: spec-engine.js parses the card's declarative provider specs, types.js contract
 src/balance-service.js  official-balance outbound query
 src/quota-service.js    subscription-quota outbound query
-src/http-helpers.js   shared guards and helpers: same-origin, refuse redirects, loopback http, request body reading (readBody)
-src/client/           web UI source (esbuild → lib/client.js)
+src/shared/           neutral layer: http.js shared guards and helpers (same-origin, refuse redirects, loopback http, readBody), storage.js rolling storage domain, quick-reader.js quick-reader registry
+src/client/           web UI source (esbuild → lib/client.js; observatory, per-session Usage tab, charts and page-memory data caches)
 src/tui/              terminal face: scene, data, draw, strip
 src/host/             schemastery config schema and pricing config
 lib/client.js         committed client bundle (rebuilt by npm run build)
 types/                generated declarations (npm run build:types)
 types-shims/          type shims for the few Node/peer modules off the dependency tree
 locale/               zh/en copy dictionaries (en.json / zh.json)
+assets/               icons, logos and README screenshots
+docs/                 user-facing configuration, compatibility, development and rate-card docs (`docs/en/` is English)
 test/                 suites and fixtures
 packages/             the optional usage_query companion package
-scripts/              build-client.mjs, record-quota-fixture.mjs, reconcile.mjs
+scripts/              build (build-client / build-canvas-demo), fixture recording, reconciliation, perf baseline and screenshot-matrix tools
 ```
 
 The data card's field semantics and constraints: [RATECARD](./RATECARD.md).

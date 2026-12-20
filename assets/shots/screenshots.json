@@ -1,7 +1,19 @@
 [
   "canvas-wide.png",
   "quota-expanded.png",
-  "budget-panel.png",
   "canvas-recon.png",
-  "peak-hours.png"
+  "budget-panel.png",
+  "peak-hours.png",
+  "usage-overview.png",
+  "usage-step.png",
+  "foot-persistent.png",
+  "foot-float.png",
+  "budget-panel-light.png",
+  "canvas-recon-light.png",
+  "canvas-wide-light.png",
+  "foot-float-light.png",
+  "foot-persistent-light.png",
+  "quota-expanded-light.png",
+  "usage-overview-light.png",
+  "usage-step-light.png"
 ]

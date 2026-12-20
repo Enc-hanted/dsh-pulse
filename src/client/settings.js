@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo, useSyncExternalStore, jsx, jsxs } from "./react.js";
-import { fetchSettings, fill, invalidateSettings, loadStats, payloadCache, writeSettings, statsState, subscribeStats } from "./stores.js";
+import { fetchSettings, invalidateSettings, writeSettings } from "./stores/settings.js";
+import { fill } from "./i18n.js";
+		import { invalidatePricingAndReload, loadStats, statsState, subscribeStats } from "./stores/stats.js";
 import { Btn, Checkbox, Input, PillBtn } from "./adapter.js";
-import { PEAK_HOURS } from "../pricing-facts.js";
+import { PEAK_HOURS } from "../pricing/index.js";
 import { DEFAULT_USD_TO_CNY, accentEntryOf, buildView, daysBetween, familyRouteOf, localDay, modelAccentMap, modelKey, moneyCny, providerLabelOf, shiftDay } from "./../view.js";
 		//#region settings page
 
@@ -291,10 +293,7 @@ import { DEFAULT_USD_TO_CNY, accentEntryOf, buildView, daysBetween, familyRouteO
 						}));
 						// The dashboard's cached payload is stale now — drop it and
 						// reload the current window so the new prices show at once.
-						if (statsState.key !== null) {
-							payloadCache.delete(statsState.key);
-							loadStats(statsState.from, statsState.to);
-						}
+						invalidatePricingAndReload();
 						// The shared settings cache is stale too — invalidate so the
 						// next read (and this one) reflects the persisted section.
 						invalidateSettings();
@@ -568,4 +567,3 @@ import { DEFAULT_USD_TO_CNY, accentEntryOf, buildView, daysBetween, familyRouteO
 			] });
 		}
 		//#endregion
-

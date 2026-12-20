@@ -10,6 +10,37 @@
  *  constant so the three faces cannot drift apart on what "near exhaustion"
  *  means. */
 export declare const FOOT_WARN_PCT = 80;
+/** The quick display's attention line: a lead window at or above this used
+ *  share raises the dot. Same rule on both faces. */
+export declare const FOOT_ALERT_PCT = 90;
+/** Percentage points a challenger must beat the current lead window by
+ *  before the lead switches — stops a near tie from flipping between polls. */
+export declare const FOOT_LEAD_MARGIN = 10;
+/**
+ * The window that is actually the binding constraint for a subscription:
+ * the most-used window (lowest remaining), not the shortest one.
+ * A window with no usable usedPct is skipped; all unusable → null.
+ *
+ * `previousId` is the window shown last time. With it the switch is
+ * hysteretic: the challenger must beat the current lead by FOOT_LEAD_MARGIN
+ * points, unless the current lead is below the alert line and the challenger
+ * reaches it, or the challenger is exhausted (>= 100). Ties keep the lead.
+ *
+ * @param {{windows?: Array<{id: string, usedPct: number|null, windowMs?: number|null}>}|null|undefined} entry
+ * @param {string|null} [previousId]
+ * @returns {{id: string, usedPct: number, windowMs?: number|null}|null}
+ */
+export declare function quotaLeadWindow(entry: {
+    windows?: Array<{
+        id: string;
+        usedPct: number | null;
+        windowMs?: number | null;
+    }>;
+} | null | undefined, previousId?: string | null): {
+    id: string;
+    usedPct: number;
+    windowMs?: number | null;
+} | null;
 /** Resolve the displayed source: `{kind: "official", balance}` or
  *  `{kind: "quota", route, entry}`; null when nothing answers. An explicit
  *  choice whose query is not answering keeps its kind (the face shows the

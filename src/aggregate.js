@@ -20,8 +20,8 @@
  */
 
 import { z } from "zod";
-import { AUX_PRICE_AS, BEIJING_OFFSET_MS, DEFAULT_USD_TO_CNY, PEAK_HOURS, activeCard } from "./pricing-facts.js";
-import { dayStart, localDay, modelKey } from "./view/keys.js";
+import { AUX_PRICE_AS, BEIJING_OFFSET_MS, DEFAULT_USD_TO_CNY, PEAK_HOURS, activeCard } from "./pricing/facts.js";
+import { dayStart, localDay, modelKey } from "./pricing/keys.js";
 
 // Calendar primitives live in view/keys.js — their single home — and are
 // re-exported here so existing aggregate imports keep working.
@@ -115,7 +115,7 @@ const EMPTY_TIER = () => ({
   cacheWrite: { peak: 0, offpeak: 0 },
 });
 
-function addTokens(bucket, usage) {
+function addUsageTokens(bucket, usage) {
   bucket.input += num(usage.inputTokens);
   bucket.output += num(usage.outputTokens);
   bucket.cacheRead += num(usage.cacheReadTokens);
@@ -245,6 +245,12 @@ export const pulseUsageSchema = z.object({
 export const pulseUsageStateSchema = pulseUsageSchema.extend({
   lastTurn: z.number().int().nonnegative().nullable(),
   inheritedEventCount: z.number().int().nonnegative(),
+  /** Millisecond timestamp of the newest event the fold has seen (any type
+   *  with a usable `time`), so a session row can say "最后活跃 N 前" from a
+   *  real instant instead of a noon-anchored day. Optional: rows persisted
+   *  before version 15 carry no key and the client falls back to the day
+   *  anchor; the version bump is what replays history to fill it. */
+  lastAt: z.number().int().nonnegative().nullable().optional(),
 });
 
 /** Local `HH` hour key for a timestamp (e.g. "07", "23"). */
@@ -252,7 +258,7 @@ function hourKey(timeMs) {
   return String(new Date(timeMs).getHours()).padStart(2, "0");
 }
 
-// Peak-tier pricing facts live in pricing-facts.js — their single home —
+// Peak-tier pricing facts live in pricing/facts.js — their single home —
 // and are re-exported here so existing aggregate imports keep working.
 export { BEIJING_OFFSET_MS, PEAK_HOURS };
 
@@ -323,13 +329,10 @@ function titleInputEstimate(data) {
  *  the official hours; an explicit empty array is meaningful — "no peak
  *  hours", i.e. flat pricing — and survives; a non-empty array whose entries
  *  are all invalid falls back to the official hours (garbage never becomes
- *  "flat" silently). Never throws from the fold over bad settings. */
-export function normalizePeakHours(hours) {
-  if (!Array.isArray(hours)) return [...PEAK_HOURS];
-  const valid = hours.filter((h) => Number.isInteger(h) && h >= 0 && h <= 23);
-  if (valid.length === 0 && hours.length > 0) return [...PEAK_HOURS];
-  return [...new Set(valid)].sort((a, b) => a - b);
-}
+ *  "flat" silently). Never throws from the fold over bad settings. The
+ *  single home is pricing/facts.js (next to `PEAK_HOURS`); re-exported so
+ *  existing aggregate imports keep working. */
+export { normalizePeakHours } from "./pricing/facts.js";
 
 /** `"peak"` | `"offpeak"` pricing tier of a timestamp under the given peak
  *  hours (Beijing time, hour granularity). Accepts an hour array or the Set
@@ -393,6 +396,8 @@ export function tierAt(timeMs, peakHours = PEAK_HOURS) {
  * @property {string|null} [title]
  * @property {number} [delegationDepth]
  * @property {string|null} [firstDay] - earliest attributed day.
+ * @property {number} [lastAt] - the newest event time the fold saw (ms); the
+ *   session rows' relative label reads from it, absent on pre-15 rows.
  * @property {string|null} [day] - the windowed record's anchor day.
  * @property {Object.<string, any>} [byDay] - day → token totals.
  * @property {Object.<string, Object.<string, any>>} [modelsByDay] - day → model → tokens.
@@ -418,8 +423,10 @@ export function tierAt(timeMs, peakHours = PEAK_HOURS) {
  *  model, and `plugin:timeline/request` at least carries its call. 12 was
  *  the fork-aware fold: a seeded session's inherited prefix stops counting,
  *  so every row persisted before it replays from its log. 11 added the tool
- *  histogram. */
-export const PULSE_STATE_VERSION = 14;
+ *  histogram. 15 stamps every fold with `lastAt` — the newest event time the
+ *  unit has seen — so the session list's relative label reads from a real
+ *  instant; rows persisted before it replay once from their logs. */
+export const PULSE_STATE_VERSION = 15;
 
 /** The registry's fork cut, normalized: a positive safe integer, else 0
  *  (unseeded sessions, synthetic folds, older hosts that pass nothing). */
@@ -557,12 +564,12 @@ export function pulseProjectionDefinition({ peakHoursFor, stateVersion = PULSE_S
     const next = { ...state };
     next.byDay = { ...state.byDay };
     const daily = { ...(state.byDay[day] ?? EMPTY_TOKENS()) };
-    addTokens(daily, usage);
+    addUsageTokens(daily, usage);
     next.byDay[day] = daily;
     next.modelsByDay = { ...state.modelsByDay };
     const dayModels = { ...(state.modelsByDay[day] ?? {}) };
     const perModel = { ...(dayModels[key] ?? EMPTY_TOKENS()) };
-    addTokens(perModel, usage);
+    addUsageTokens(perModel, usage);
     dayModels[key] = perModel;
     next.modelsByDay[day] = dayModels;
     next.hoursByDay = prunedHours(state.hoursByDay, day);
@@ -570,7 +577,7 @@ export function pulseProjectionDefinition({ peakHoursFor, stateVersion = PULSE_S
     const dayHours = { ...(next.hoursByDay[day] ?? {}) };
     const hourModels = { ...(dayHours[hh] ?? {}) };
     const perHourModel = { ...(hourModels[key] ?? EMPTY_TOKENS()) };
-    addTokens(perHourModel, usage);
+    addUsageTokens(perHourModel, usage);
     hourModels[key] = perHourModel;
     dayHours[hh] = hourModels;
     next.hoursByDay = { ...next.hoursByDay, [day]: dayHours };
@@ -613,13 +620,19 @@ export function pulseProjectionDefinition({ peakHoursFor, stateVersion = PULSE_S
     stateSchema: pulseUsageStateSchema,
     init(_header, inheritedEventCount) {
       return {
-        byDay: {}, modelsByDay: {}, hoursByDay: {}, tiersByDay: {}, turnsByDay: {}, toolCallsByDay: {}, toolHistogramByDay: {}, auxByDay: {}, firstDay: null, lastTurn: null, inheritedEventCount: cutOf(inheritedEventCount), title: null,
+        byDay: {}, modelsByDay: {}, hoursByDay: {}, tiersByDay: {}, turnsByDay: {}, toolCallsByDay: {}, toolHistogramByDay: {}, auxByDay: {}, firstDay: null, lastTurn: null, inheritedEventCount: cutOf(inheritedEventCount), lastAt: null, title: null,
       };
     },
     apply(state, event) {
       if (event === null || typeof event !== "object") return state;
       const { type, data } = event;
       if (data === null || typeof data !== "object") return state;
+      // Stamp the newest event time before any branch returns: every path
+      // below either returns `state` or a spread of it, so the stamp rides
+      // them all. Inherited prefix events are older than the fork, so the
+      // monotonic max lands on the session's own latest activity.
+      const at = typeof event.time === "number" && Number.isFinite(event.time) && event.time > 0 ? event.time : null;
+      if (at !== null && at > (state.lastAt ?? 0)) state = { ...state, lastAt: at };
       if (type === "session/title") {
         // Last title wins: the log carries one per generation (llm or
         // fallback), and the newest names the session best. Rides the
@@ -898,6 +911,7 @@ export function sliceRecord(record, fromDay, toDay) {
     title: record.title ?? null,
     delegationDepth: Number.isFinite(record.delegationDepth) ? record.delegationDepth : 0,
     day: anchor,
+    ...(typeof record.lastAt === "number" && Number.isFinite(record.lastAt) && record.lastAt > 0 ? { lastAt: record.lastAt } : {}),
     byDay,
     modelsByDay,
     hoursByDay,
@@ -933,23 +947,38 @@ export function sliceRecord(record, fromDay, toDay) {
  * @param {string} [options.id] - session id echoed into the result.
  * @param {{id?: string|null, createdAt?: number|null, cwd?: string|null, origin?: string, parentSession?: string|null, delegationDepth?: number}} [options.header] - the session header (identity fields).
  * @param {number} [options.inheritedEventCount] - the fork cut: events with a lower `seq` are the parent's and stay out.
- * @returns {{id: string|null, header: object, events: Array, turns: Array, aux: Array}}
+ * @param {(progress: {phase: string, done: number, total: number}) => void} [options.onProgress] - optional real progress: raw log scan (`events`) then per-turn detail build (`steps`).
+ * @returns {{id: string|null, header: object, events: Array, turns: Array, turnDetails: Array, aux: Array}}
  *   `events` = `[{t, i, o, cr, cw, key}]` sorted by time; `turns` =
  *   `[{start, end, preview}]` in time order, where `preview` is the turn's
  *   opening user message flattened and capped to 40 code points (null when
- *   the turn carries no user text); `aux` = `[{t, kind, key?, in?, out?}]`
+ *   the turn carries no user text); `turnDetails` = one deep-dive ledger per
+ *   turn (full prompt, steps with token buckets/text, paired tool calls);
+ *   `aux` = `[{t, kind, key?, in?, out?}]`
  *   with `kind` one of `search`, `title`, `timeline` (a report request),
  *   `timeline-report` (a summary that landed), `timeline-failure`.
  */
-export function timelineEvents(events, { id = null, header = null, inheritedEventCount = 0 } = {}) {
+export function timelineEvents(events, { id = null, header = null, inheritedEventCount = 0, onProgress = null } = {}) {
   const out = [];
   const turns = [];
+  const turnPrompts = [];
   const aux = [];
+  const report = typeof onProgress === "function"
+    ? (progress) => { try { onProgress(progress); } catch { /* progress must never abort the fold */ } }
+    : null;
+  const list = Array.isArray(events) ? events : [];
+  const eventTotal = list.length;
+  if (report !== null) report({ phase: "events", done: 0, total: eventTotal });
+  let scanned = 0;
   const cut = cutOf(inheritedEventCount);
   let openStart = null;
   let pendingPreview = null;
+  let pendingPrompt = null;
   let standbyPreview = null;
-  for (const event of Array.isArray(events) ? events : []) {
+  let standbyPrompt = null;
+  for (const event of list) {
+    scanned += 1;
+    if (report !== null && scanned % 256 === 0 && scanned < eventTotal) report({ phase: "events", done: scanned, total: eventTotal });
     if (event === null || typeof event !== "object") continue;
     if (isInherited(event, cut)) continue;
     if (event.type === "assistant/message") {
@@ -962,22 +991,29 @@ export function timelineEvents(events, { id = null, header = null, inheritedEven
         openStart = t;
         // A queued user message can land in the log before its turn opens.
         pendingPreview = standbyPreview;
+        pendingPrompt = standbyPrompt;
         standbyPreview = null;
+        standbyPrompt = null;
       }
     } else if (event.type === "user/message") {
       const text = turnPreviewOf(event.data);
       if (text !== null) {
         if (openStart !== null) {
-          if (pendingPreview === null) pendingPreview = text;
+          if (pendingPreview === null) { pendingPreview = text; pendingPrompt = turnPromptOf(event.data); }
         } else {
           standbyPreview = text;
+          standbyPrompt = turnPromptOf(event.data);
         }
       }
     } else if (event.type === "turn/end" && openStart !== null) {
       const t = num(event.time);
-      if (t > 0 && t >= openStart) turns.push({ start: openStart, end: t, preview: pendingPreview });
+      if (t > 0 && t >= openStart) {
+        turns.push({ start: openStart, end: t, preview: pendingPreview });
+        turnPrompts.push(pendingPrompt);
+      }
       openStart = null;
       pendingPreview = null;
+      pendingPrompt = null;
     } else if (event.type === "web/deepseek-search-llm-request") {
       const t = num(event.time);
       if (t > 0) aux.push({ t, kind: "search" });
@@ -1026,7 +1062,148 @@ export function timelineEvents(events, { id = null, header = null, inheritedEven
       parentSession: header.parentSession ?? null,
       delegationDepth: Number.isFinite(header.delegationDepth) ? header.delegationDepth : 0,
     };
-  return { id: id ?? headerOut.id ?? null, header: headerOut, events: out, turns, aux };
+  return { id: id ?? headerOut.id ?? null, header: headerOut, events: out, turns, turnDetails: buildTurnDetails(events, turns, cut, turnPrompts, report), aux };
+}
+
+/**
+ * Per-turn deep-dive material for the 用量 view: one record per closed turn
+ * (same order as `turns`) carrying the full opening prompt and its step/tool
+ * ledger. Every number comes from the session's own event log:
+ * `step/start`/`step/end` frame each model request; `assistant/message` carries
+ * its usage and text; `tool/call` + the matching `tool/result` frame one
+ * invocation. Bounded previews keep the wire small — the exact character
+ * counts ride along.
+ *
+ * @param {Array<any>} events - raw session events (fork-inherited ones skipped)
+ * @param {Array<{start:number,end:number}>} turns - closed turn windows
+ * @param {number} cut - inherited-event cut (see cutOf)
+ * @param {Array<string|null>} prompts - full opening prompt per turn
+ * @returns {Array<object>}
+ */
+function buildTurnDetails(events, turns, cut, prompts, report = null) {
+  if (!Array.isArray(turns) || turns.length === 0) return [];
+  const details = turns.map((tr, i) => ({
+    index: i + 1, start: tr.start, end: tr.end,
+    prompt: typeof prompts?.[i] === "string" ? prompts[i] : null,
+    steps: [], toolCalls: [],
+  }));
+  let cursor = 0;
+  const own = (Array.isArray(events) ? events : [])
+    .filter((event) => event !== null && typeof event === "object" && !isInherited(event, cut) && num(event.time) > 0)
+    .slice()
+    .sort((a, b) => num(a.time) - num(b.time));
+  const detailTotal = own.length;
+  if (typeof report === "function") report({ phase: "steps", done: 0, total: detailTotal });
+  const detailAt = (t) => {
+    while (cursor < details.length && t > details[cursor].end) cursor += 1;
+    const detail = details[cursor];
+    return detail !== undefined && t >= detail.start && t <= detail.end ? detail : null;
+  };
+  const stepByKey = new Map();
+  const callById = new Map();
+  let currentStep = null;
+  let detailDone = 0;
+  for (const event of own) {
+    detailDone += 1;
+    if (typeof report === "function" && detailDone % 256 === 0 && detailDone < detailTotal) report({ phase: "steps", done: detailDone, total: detailTotal });
+    const t = num(event.time);
+    const data = event.data !== null && typeof event.data === "object" ? event.data : {};
+    const detail = detailAt(t);
+    if (detail === null) continue;
+    if (event.type === "step/start") {
+      const stepNo = Number.isFinite(Number(data.step)) ? Number(data.step) : detail.steps.length + 1;
+      const st = {
+        step: stepNo, start: t, end: null, durationMs: null, requests: 0,
+        provider: null, model: null,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        text: "", textChars: 0,
+      };
+      detail.steps.push(st);
+      stepByKey.set(`${String(data.turn ?? detail.index)}:${String(stepNo)}`, st);
+      currentStep = st;
+    } else if (event.type === "assistant/message") {
+      const key = `${String(data.turn ?? detail.index)}:${String(data.step ?? "")}`;
+      let st = stepByKey.get(key) ?? currentStep;
+      if (st === null || st === undefined) {
+        st = { step: Number(data.step) || detail.steps.length + 1, start: t, end: null, durationMs: null, requests: 0, provider: null, model: null, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, text: "", textChars: 0 };
+        detail.steps.push(st);
+        currentStep = st;
+      }
+      st.requests += 1;
+      const u = compactUsage(event);
+      if (u !== null) {
+        st.tokens.input += u.i; st.tokens.output += u.o; st.tokens.cacheRead += u.cr; st.tokens.cacheWrite += u.cw;
+      }
+      const source = data.message?.source;
+      if (source !== null && typeof source === "object") {
+        if (typeof source.provider === "string") st.provider = source.provider;
+        if (typeof source.model === "string") st.model = source.model;
+      }
+      const text = assistantTextOf(data.message);
+      if (text !== "") {
+        st.textChars += text.length;
+        if (st.text.length < 400) st.text += (st.text === "" ? "" : "\n") + text.slice(0, 400 - st.text.length);
+      }
+    } else if (event.type === "step/end") {
+      const key = `${String(data.turn ?? detail.index)}:${String(data.step ?? "")}`;
+      const st = stepByKey.get(key) ?? currentStep;
+      if (st !== null && st !== undefined) {
+        st.end = t;
+        st.durationMs = Math.max(0, t - st.start);
+      }
+    } else if (event.type === "tool/call") {
+      const args = typeof data.arguments === "string" ? data.arguments : JSON.stringify(data.arguments ?? "");
+      const call = {
+        callId: String(data.callId ?? ""), step: Number.isFinite(Number(data.step)) ? Number(data.step) : null,
+        name: typeof data.name === "string" && data.name !== "" ? data.name : "(unnamed)",
+        args: args.slice(0, 600), argsChars: args.length,
+        startedAt: t, durationMs: null, isError: null, resultChars: null,
+      };
+      detail.toolCalls.push(call);
+      if (call.callId !== "") callById.set(call.callId, call);
+    } else if (event.type === "tool/result") {
+      const id = data.message?.toolCallId ?? data.message?.source?.callId;
+      const call = id === undefined ? undefined : callById.get(String(id));
+      if (call !== undefined) {
+        call.durationMs = Math.max(0, t - call.startedAt);
+        call.isError = data.message?.isError === true;
+        const content = data.message?.content;
+        call.resultChars = Array.isArray(content)
+          ? content.reduce((n, block) => n + (typeof block?.text === "string" ? block.text.length : 0), 0)
+          : null;
+      }
+    }
+  }
+  for (const detail of details) {
+    detail.steps.sort((a, b) => a.step - b.step || a.start - b.start);
+    detail.toolCalls.sort((a, b) => a.startedAt - b.startedAt);
+  }
+  return details;
+}
+
+/** First non-empty text block of a user message, original formatting preserved. */
+function turnPromptOf(data) {
+  const content = data?.content;
+  const blocks = Array.isArray(content)
+    ? content
+    : typeof content === "string" ? [{ type: "text", text: content }] : [];
+  for (const block of blocks) {
+    if (block === null || typeof block !== "object" || block.type !== "text") continue;
+    if (typeof block.text !== "string" || block.text.trim() === "") continue;
+    return block.text.trim();
+  }
+  return null;
+}
+
+/** Text blocks of an assistant message joined in order (reasoning/tool blocks excluded). */
+function assistantTextOf(message) {
+  const content = message?.content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (block !== null && typeof block === "object" && block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") parts.push(block.text.trim());
+  }
+  return parts.join("\n");
 }
 
 /** The turn preview carried on a timeline turn: the first non-empty text

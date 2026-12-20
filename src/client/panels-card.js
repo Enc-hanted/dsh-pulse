@@ -1,7 +1,12 @@
 import { useState, useEffect, useRef, jsx, jsxs } from "./react.js";
 import { DP_BUILD } from "./css.js";
-import { fill, invalidateSettings, loadStats, payloadCache, payloadError, statsState } from "./stores.js";
+import { fill } from "./i18n.js";
+import { invalidateSettings } from "./stores/settings.js";
+		import { invalidatePricingAndReload } from "./stores/stats.js";
+import { payloadError } from "./stores/endpoints.js";
 import { Btn, Checkbox, Input } from "./adapter.js";
+// card.js directly (not the barrel): credentialRoutingDiff is not on the
+// pinned public surface, and card.js is pure domain — a legal client edge.
 import { cardDiff, credentialRoutingDiff } from "../pricing/card.js";
 		/** Numeric semantic-version compare: `a` newer than `b` → >0. The
 		 *  prerelease suffix is ignored, which is what this comparison needs
@@ -47,8 +52,7 @@ import { cardDiff, credentialRoutingDiff } from "../pricing/card.js";
 		useEffect(() => { load(); }, []);
 		const afterApply = () => {
 			invalidateSettings();
-			payloadCache.clear();
-			if (statsState.key !== null) loadStats(statsState.from, statsState.to);
+			invalidatePricingAndReload({ clearAll: true });
 			return load();
 		};
 		const stagePreview = (card, origin) => setState((s) => ({

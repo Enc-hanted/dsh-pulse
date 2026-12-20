@@ -1,10 +1,14 @@
 import { useState, useEffect, jsx, jsxs } from "./react.js";
 import { NS, en, zh } from "./locale.js";
-import { loadPanels, loadTheme, markSessionsInjectFired, markSessionsReady, openOverlay, savePanels, setSessionsSource, setTheme, subscribePanels, subscribeTheme } from "./stores.js";
+import { loadPanels, loadTheme, openOverlay, savePanels, setOverlayOpen, setTheme, subscribePanels, subscribeTheme } from "./stores/preferences.js";
+import { markSessionsInjectFired, markSessionsReady, setArchivedSessionIds, setSessionsSource } from "./stores/sessions-bridge.js";
 import { PulseDashboard } from "./dashboard.js";
 import { PricingPage } from "./settings.js";
 import { PulseCommandCard, PulseFooterAction, PulseOverlay, PulseSection } from "./slots.js";
+import { PulseUsageJump, setUsageNavigator } from "./session-open.js";
+import { PulseUsageView } from "./usage-view.js";
 import { defineStore, Switch, Tag, primitives } from "./adapter.js";
+import { installCss } from "./css.js";
 		//#region plugin
 		/** General-settings row: the sidebar-balance indicator as a first-class
 		 *  preference. Reads through the store seat's `useStore`; the switch
@@ -64,6 +68,18 @@ import { defineStore, Switch, Tag, primitives } from "./adapter.js";
 		 * @param {object} ctx - client root context.
 		 */
 		export function apply(ctx) {
+			/** The stylesheet is the FIRST effect: every surface below registers
+			 *  its slots from this same apply, so by the time any host renders a
+			 *  pulse slot the sheet is already in document.head (ESM import
+			 *  order guarantees installCss's module strings are evaluated).
+			 *  Owned by the plugin context — the cleanup removes the tag, so a
+			 *  disabled plugin leaves no style residue; a re-enable (or an HMR
+			 *  re-apply) reuses the same `data-plugin-css` id and refreshes rev
+			 *  + content in place. */
+			ctx.effect(() => {
+				const tag = installCss(document);
+				return () => tag.remove();
+			}, "dsh-pulse: stylesheet");
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "dsh-pulse: copy dictionaries");
 			const t = ctx.locale.bind(NS);
 			/** 会话域注入：「聚焦当前窗口工作区」靠它问宿主「主视图当前保留
@@ -254,6 +270,65 @@ import { defineStore, Switch, Tag, primitives } from "./adapter.js";
 			seatAttempt("plugins.detail.section", () => ctx.effect(() => injectSeat("plugins.detail.section", () => ctx.slots.register({
 				name: "plugins.detail.section", id: "pulse", inject: () => ({ t }),
 			}, PulseDetailSection)), "dsh-pulse: detail section"));
+			/** 已归档会话集合：宿主的 workspaces.list 快照是唯一事实来源。订阅它，
+			 *  让观测台的「会话」入口列表能把归档行标出来并停掉用量跳转。 */
+			let archivedBound = false;
+			const bindArchivedIds = (scope) => {
+				if (archivedBound) return;
+				const ws = typeof scope.get === "function" ? scope.get("workspaces") : scope.workspaces;
+				const list = ws !== null && ws !== undefined ? ws.list : null;
+				if (list === null || list === undefined || typeof list.getSnapshot !== "function" || typeof list.subscribe !== "function") return;
+				archivedBound = true;
+				scope.effect(() => {
+					const sync = () => setArchivedSessionIds(list.getSnapshot()?.archivedSessionIds ?? []);
+					sync();
+					const stop = list.subscribe(sync);
+					return () => { if (typeof stop === "function") stop(); setArchivedSessionIds([]); };
+				}, "dsh-pulse: archived session ids");
+			};
+			try { bindArchivedIds(ctx); } catch (error) { ctx.logger?.warn?.("dsh-pulse: archived session ids unavailable", error); }
+			try { if (!archivedBound && typeof ctx.inject === "function") ctx.inject(["workspaces"], bindArchivedIds); } catch (error) { ctx.logger?.warn?.("dsh-pulse: archived session ids unavailable", error); }
+			/** 「用量」会话视图页签（conversation.view）：与对话 / 轨迹 / 统计
+			 *  并列、会话级、全生命周期。它的导航器（观测台会话行 → 该会话
+			 *  的用量页签）走可选服务 uiWorkspace.openSession。该服务与
+			 *  sessions 一样是 Cordis 服务、可能晚于本插件加载——apply 时
+			 *  直读经常是空（P0：会话行点了没反应），必须走 inject 等待，
+			 *  服务兑现时绑定导航器并补跑挂起的点击。 */
+			const bindUiWorkspace = (scope) => {
+				const ws = typeof scope.get === "function" ? scope.get("uiWorkspace") : scope.uiWorkspace;
+				if (ws !== undefined && ws !== null && typeof ws.openSession === "function") {
+					setUsageNavigator((id) => { setOverlayOpen(false); ws.openSession(id); });
+				}
+			};
+			try { bindUiWorkspace(ctx); } catch { /* direct read unavailable yet */ }
+			try {
+				if (typeof ctx.inject === "function") {
+					ctx.inject(["uiWorkspace"], (scope) => { bindUiWorkspace(scope); });
+				}
+			} catch (error) {
+				ctx.logger?.warn?.("dsh-pulse: uiWorkspace service wait unavailable", error);
+			}
+			seatAttempt("conversation.view", () => ctx.effect(() => injectSeat("conversation.view", () => ctx.slots.register({
+				name: "conversation.view", id: "pulse-usage", order: 50, label: () => t("usageTitle"),
+				inject: () => ({ t }),
+			}, PulseUsageView)), "dsh-pulse: usage view"));
+			/** 观测台会话行点击 → 该会话的「用量」页签：监听器挂在始终
+			 *  存在的会话头部 actions 槽里。store 与 conversation.session
+			 *  共用同一个 handle（从槽注册表取），所以它的 actions.setView
+			 *  改的是真实在用的 zustand 状态；只写 localStorage 对已挂载
+			 *  的会话 store 不管用。 */
+			seatAttempt("conversation.session.header.actions", () => ctx.effect(() => injectSeat("conversation.session.header.actions", () => {
+				const sessionEntry = ctx.slots.entries("conversation.session").find((entry) => entry.store !== undefined);
+				if (sessionEntry === undefined) {
+					ctx.logger?.warn?.("dsh-pulse: conversation store handle missing for the usage jump listener");
+					return;
+				}
+				return ctx.slots.register({
+					name: "conversation.session.header.actions",
+					id: "dsh-pulse-usage-jump",
+					order: 50,
+					store: sessionEntry.store,
+				}, PulseUsageJump);
+			}), "dsh-pulse: usage jump listener"));
 		}
 		//#endregion
-

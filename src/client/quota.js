@@ -1,7 +1,8 @@
 import { useState, useMemo, jsx, jsxs } from "./react.js";
 import { quotaDayStart } from "../view.js";
 import { Seg } from "./adapter.js";
-import { fill, fmtTokens } from "./stores.js";
+import { fill } from "./i18n.js";
+import { fmtTokens } from "./stores/format.js";
 import { quotaBurn, quotaCalibrate, quotaCoverage, quotaFeeShare, quotaMonthlyFee, quotaMoney, quotaProjectAttribution, quotaWindowTokens } from "./../view.js";
 		//#region subscription quota surfaces
 		/** Compact duration words for reset countdowns (<1h → minutes, <48h →
@@ -285,4 +286,3 @@ import { quotaBurn, quotaCalibrate, quotaCoverage, quotaFeeShare, quotaMonthlyFe
 			] });
 		}
 		//#endregion
-

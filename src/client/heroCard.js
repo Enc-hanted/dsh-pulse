@@ -1,8 +1,11 @@
 import { jsx, jsxs } from "./react.js";
-import { UNPRICED_HINT_TOKENS, fill, fmtTokens } from "./stores.js";
+import { UNPRICED_HINT_TOKENS } from "./stores/stats.js";
+import { fill } from "./i18n.js";
+import { fmtTokens } from "./stores/format.js";
 import { quotaDur, quotaEntryName, quotaRankEntries, quotaWindowCls, quotaWindowLabel } from "./quota.js";
 import { Btn, TooltipPrim, primitives } from "./adapter.js";
-import { balanceRunwayDays, statSideRow } from "./charts.js";
+import { balanceRunwayDays } from "./stats-utils.js";
+import { statSideRow } from "./rows.js";
 import { moneyParts } from "../view.js";
 		//#region heroCard
 		/**

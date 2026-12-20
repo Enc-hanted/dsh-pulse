@@ -10,7 +10,9 @@
  */
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
 	viewSlice, mergeRecord, money, wrapDisplay, displayWidth, eqId,
@@ -21,6 +23,7 @@ import {
 	noteCurrentSession, pulseStripToggle, stripStore, _resetStripForTests,
 } from "../src/tui.js";
 import { collect, foldCache } from "../src/tui/data.js";
+import { buildDayCsv, buildWindowRows, writeCsv } from "../src/tui/csv-export.js";
 import { setQuickReader } from "../src/tui/strip.js";
 import { DEFAULT_USD_TO_CNY, MODEL_SEP, applyDisplay, costOf } from "../src/view.js";
 
@@ -697,6 +700,43 @@ test("strip quick segment: official balance, pct band (≥80% warns), no-source 
 	_resetStripForTests();
 });
 
+test("strip refresh generation: a slow stale collect cannot overwrite a newer snapshot", async () => {
+	_resetStripForTests();
+	const gate = {}; // the slow refresh parks its listSessions on this
+	const mkCtx = (id, gateObj) => ({
+		get(name) {
+			if (name === "sessionQuery") {
+				return {
+					listSessions: async () => {
+						if (gateObj) await new Promise((resolve) => { gateObj.resolve = resolve; });
+						return [{ header: { version: 1, id, createdAt: DAY_TS - 3_600_000, cwd: "D:/proj" }, live: false, persisted: true }];
+					},
+					readSession: async (header) => ({
+						session: header, inheritedEventCount: 0,
+						events: [messageEvent(DAY_TS, 1000)],
+					}),
+				};
+			}
+			return undefined;
+		},
+	});
+	// First refresh is slow (parked); the second refresh, on a newer ctx,
+	// finishes first and must own the snapshot even after the slow one lands.
+	stripStore.ctx = mkCtx("sess-slow", gate);
+	stripStore.entryConfig = {};
+	const slow = stripStore.refresh(false);
+	stripStore.ctx = mkCtx("sess-fast", null);
+	await stripStore.refresh(false);
+	assert.equal(stripStore.snap.status, "ok");
+	assert.deepEqual(stripStore.snap.data.sessions.map((s) => s.id), ["sess-fast"],
+		"the newer refresh's snapshot is on the store");
+	gate.resolve();
+	await slow;
+	assert.deepEqual(stripStore.snap.data.sessions.map((s) => s.id), ["sess-fast"],
+		"the stale late finisher is discarded by the generation guard — no overwrite, no flicker back");
+	_resetStripForTests();
+});
+
 test("fmtTokens: one abbreviation for both faces, B tier included", () => {
 	assert.equal(fmtTokens(1.5e9), "1.5B");
 	assert.equal(fmtTokens(830_400), "830.4k");
@@ -841,6 +881,72 @@ test("apply falls back to direct commands.register when mediated admission throw
 		"all six commands must land via the documented C-070 direct boundary");
 	assert.equal(warns.filter((w) => w.includes("C-070")).length, 1, "the mediated fallback warns once per apply, not once per command");
 	assert.equal(warns.length, 1, "no per-command failure spam on the fallback path");
+});
+
+/* ---- CSV export: pure row assembly + the thin sync write ---- */
+
+function csvDayData(day) {
+	return {
+		sessions: [{
+			id: "sess-1",
+			title: '说 "你好"',
+			recency: DAY_TS,
+			record: {
+				byDay: { [day]: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 } },
+				modelsByDay: { [day]: { [`deepseek${MODEL_SEP}deepseek-v4-pro`]: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 } } },
+				hoursByDay: { [day]: { "14": { [`deepseek${MODEL_SEP}deepseek-v4-pro`]: { input: 1000 } } } },
+				turnsByDay: { [day]: 3 },
+			},
+		}],
+	};
+}
+
+test("buildDayCsv: header + 单位行 pair, quote-doubled title, honest cost columns", () => {
+	const day = "2026-06-01";
+	const pricing = makePricing({ estimateModels: ["deepseek-v4-pro"] });
+	const rows = buildDayCsv(csvDayData(day), day, pricing, "time", "sess-1");
+	assert.equal(rows.length, 3, "2 header rows + 1 session row");
+	assert.deepEqual(rows[0], ["session", "title", "date", "time", "turns", "tokens", "cost_cny", "pricing"]);
+	assert.deepEqual(rows[1], ["会话ID", "标题", "日期", "时段", "轮次", "tokens数", "费用(CNY)", "计价"]);
+	// Embedded quotes doubled per CSV rules; the dominant hour (14:00) comes
+	// from hoursByDay, and the GA-gap estimate prices as 估算.
+	assert.deepEqual(rows[2], [
+		"sess-1", '"说 ""你好"""', day, "14:00", 3, 1000, "0.0040", "估算",
+	]);
+	// costEnabled: false drops the money columns entirely.
+	const noCost = buildDayCsv(csvDayData(day), day, { ...makePricing({ estimateModels: ["deepseek-v4-pro"] }), costEnabled: false }, "time", null);
+	assert.deepEqual(noCost[0], ["session", "title", "date", "time", "turns", "tokens"]);
+	assert.equal(noCost[2].length, 6);
+});
+
+test("buildWindowRows: per (day, model) rows, zero-use models skipped, pricing label", () => {
+	const day = "2026-06-01";
+	const key = `deepseek${MODEL_SEP}deepseek-v4-pro`;
+	const data = {
+		record: {
+			modelsByDay: {
+				[day]: {
+					[key]: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 },
+					[`${key}-idle`]: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				},
+			},
+		},
+	};
+	const pricing = makePricing({ estimateModels: ["deepseek-v4-pro"] });
+	const rows = buildWindowRows(data, [day], pricing);
+	assert.equal(rows.length, 3, "2 header rows + 1 non-zero model row (the zero-use model is skipped)");
+	assert.deepEqual(rows[0], ["date", "provider", "model", "input", "output", "cache_read", "cache_write", "tokens", "cost_cny", "pricing"]);
+	assert.deepEqual(rows[1], ["日期", "厂商", "模型", "输入", "输出", "缓存读", "缓存写", "tokens数", "费用(CNY)", "计价"]);
+	assert.deepEqual(rows[2], [day, "deepseek", '"deepseek-v4-pro"', 1000, 0, 0, 0, 1000, "0.0040", "估算"]);
+});
+
+test("writeCsv: one sync write, BOM + \\n, no trailing content surprises", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pulse-csv-"));
+	const file = join(dir, "pulse-test.csv");
+	writeCsv(file, [["a", "b"], ['c" d', ""]]);
+	const text = readFileSync(file, "utf8");
+	assert.ok(text.startsWith("\uFEFF"), "the Excel-friendly BOM leads the file");
+	assert.equal(text, "\uFEFFa,b\nc\" d,\n");
 });
 
 let failed = 0;

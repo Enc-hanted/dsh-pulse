@@ -1,11 +1,15 @@
 import { strict as assert } from "node:assert";
 import {
-  accentEntryOf, accentFillOf, accentLabDistance, ACCENT_MIN_DISTANCE, auxCalibration, auxDayUsage, bucketOf, bucketLabel, breaksSegments, buildView, cacheHitRateOf, clampSpan, costOf, costSeries, daysBetween,
+  accentEntryOf, accentFillOf, accentLabDistance, ACCENT_MIN_DISTANCE, auxCalibration, auxDayUsage, AUX_MODEL_KEY, bucketDaySum, bucketOf, bucketLabel, breaksSegments, buildView, cacheHitRateOf, clampSpan, costOf, costSeries, daysBetween, dayAuxTokens,
   familyRouteOf, fmtClockMs, fmtCost, heatmapCells, heatmapLevel, hourlyCostSeries, hourlySeries, isOfficialProvider, modelAccentMap, modelFilterSet, keyMatchesFilter, monthKey, niceMax,
   officialEstimateRulesFor, providerLabelOf, rangeKeys, reconDrift, reconcileSeries, rollupKeyOf, rollupModelFamilies,
   sessionGroups, sessionModelRows, shiftDay, statsFingerprint, weekStart, collaborationOf, timelineOfWork,
   quotaBurn, quotaCalibrate, quotaCoverage, quotaFeeShare, quotaMonthlyFee, quotaProjectAttribution, quotaWindowTokens,
   footHintShow, footShareOf, footTodaySplitTokens, footTodayTokens, localDay, pickFootSource,
+  FOOT_ALERT_PCT, FOOT_LEAD_MARGIN, quotaLeadWindow,
+  usageFamilyOf, usageFamilySummary, usageTurnBlocks, usageTreemap,
+  CURVE_ZOOM_ENTER, CURVE_ZOOM_EXIT, curveAnchorZoom, curveClampWindow, curvePointerAction, curveSnapToTurns, curveZoomThreshold,
+  CURVE_IDLE_GAP_MS, CURVE_IDLE_MIN_MS, curveGaps, curveGapMap, curveIdleSpans, curveExpandToTurns,
 } from "../src/view.js";
 import { burnRateSpikes, loopFingerprints, detectAnomalies } from "../src/view/anomaly.js";
 import { effectivePricing } from "../src/host/pricing-config.js";
@@ -688,6 +692,27 @@ assert.ok(offRow.cost.total > 0, "official model row carries the price");
 assert.equal(piRow.tokens.input, 1, "monthly model row keeps its own tokens");
 assert.equal(offRow.tokens.input, 1, "official model row keeps its own tokens");
 assert.equal(mixedSg.modelRows.reduce((s, r) => s + r.tokens.input, 0), 2, "model rows sum to the session totals");
+// the fold's last-activity stamp rides the row, so the client's relative
+// label can read from a real instant; its absence reads as null
+assert.equal(mixedSg.lastAt, null, "an unstamped record reads as null");
+const stampedRow = sessionGroups([sgRecord({ id: "sgT", project: "repo", subagent: false, lastAt: 1_700_000_000_000,
+  byDay: { "2026-08-14": { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 } },
+  modelsByDay: { "2026-08-14": { "pi-ai\u0000deepseek-v4-flash": { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 } } } })], { pricing: sgPricing });
+assert.equal(stampedRow[0].sessions[0].lastAt, 1_700_000_000_000, "a real last-activity stamp rides the row");
+
+// --- trend-chart aux day sums -------------------------------------------------
+// The aux estimates ride the model matrix but never the real totals, so an
+// aux-only day rendered a zero bar under a legend naming the estimate. The
+// chart's day sum adds the estimate back in model view only.
+const auxMatrix = new Map([[AUX_MODEL_KEY, { input: 2000, output: 0, cacheRead: 0, cacheWrite: 0 }]]);
+const emptyBucket = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+assert.equal(dayAuxTokens(auxMatrix), 2000, "the aux row is the estimate's own tokens");
+assert.equal(dayAuxTokens(new Map()), 0, "a matrix without aux reads zero");
+assert.equal(dayAuxTokens(null), 0, "no matrix reads zero");
+assert.equal(bucketDaySum(emptyBucket, auxMatrix, { byModel: true }), 2000, "model view: an aux-only day is a drawn day");
+assert.equal(bucketDaySum(emptyBucket, auxMatrix, { byModel: false }), 0, "type view stays real-only");
+assert.equal(bucketDaySum({ input: 100, output: 0, cacheRead: 20, cacheWrite: 0 }, auxMatrix, { byModel: true }), 2120, "real and estimated stack in model view");
+assert.equal(bucketDaySum(null, auxMatrix, { byModel: true }), 0, "a missing bucket reads zero");
 
 // --- breaksSegments: clickable break slicing of a session timeline ------------
 const tlEvents = [
@@ -709,11 +734,12 @@ assert.ok(segs[0].cost.configured, "segment cost is configured");
 const onBreak = breaksSegments([{ t: 1000, i: 5, o: 0, cr: 0, cw: 0, key: "m" }, { t: 2000, i: 5, o: 0, cr: 0, cw: 0, key: "m" }, { t: 3000, i: 5, o: 0, cr: 0, cw: 0, key: "m" }], [2000], { pricing: [] });
 assert.deepEqual(onBreak[0].tokens, { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 }, "break event lands in the first segment");
 assert.deepEqual(onBreak[1].tokens, { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 }, "later segment keeps the rest");
-// breaks clamp into the span and cap at 3
+// breaks clamp into the span and cap at MAX_SESSION_BREAKS (10)
 const clamped = breaksSegments(tlEvents, [0, 2500, 99999, 3000, 4000], { pricing: sgPricing });
 assert.equal(clamped.length, 3, "in-span marks only (0 / 99999 / 4000 clamped away)");
-const capped = breaksSegments(tlEvents, [2500, 3000, 3500, 3800], { pricing: sgPricing });
-assert.equal(capped.length, 4, "at most 3 marks → 4 segments");
+const manyBreaks = Array.from({ length: 13 }, (_, i) => 1050 + i * 200);
+const capped = breaksSegments(tlEvents, manyBreaks, { pricing: sgPricing });
+assert.equal(capped.length, 11, "at most 10 marks → 11 segments");
 const t0 = breaksSegments(tlEvents, [], { pricing: sgPricing });
 assert.equal(t0.length, 1, "no breaks → one whole segment");
 assert.deepEqual(t0[0].tokens, { input: 40, output: 10, cacheRead: 0, cacheWrite: 0 });
@@ -1722,6 +1748,237 @@ assert.equal(sameIdAmbiguous[0].sessions[0].cost.configured, true, "official wil
   assert.equal(footHintShow(0.2, { dismissed: true }).show, false, "a dismissal sticks");
   assert.deepEqual(footHintShow(0.65, { dismissed: true }).next, { dismissed: false }, "recovery to ≥60% rearms the hint");
   assert.equal(footHintShow(null, null).show, false, "no share, no suggestion");
+  // quotaLeadWindow: the most-used window is the binding one; with a previous
+  // lead the switch is hysteretic (10pp) unless it crosses the alert line or
+  // is exhausted.
+  assert.equal(FOOT_ALERT_PCT, 90); assert.equal(FOOT_LEAD_MARGIN, 10);
+  const w5 = (pct) => ({ id: "5h", usedPct: pct, windowMs: 5 * 3600000 });
+  const w7 = (pct) => ({ id: "7d", usedPct: pct, windowMs: 7 * 86400000 });
+  assert.equal(quotaLeadWindow({ windows: [w5(20), w7(100)] }).id, "7d", "leading window = highest usedPct, not windows[0]");
+  assert.equal(quotaLeadWindow({ windows: [w5(10), w7(10)] }).id, "7d", "a tie prefers the larger window");
+  assert.equal(quotaLeadWindow({ windows: [w5(null), w7(30)] }).id, "7d", "null usedPct windows do not compete");
+  assert.equal(quotaLeadWindow({ windows: [] }), null, "no usable window → null");
+  assert.equal(quotaLeadWindow({ windows: [w5(40), w7(45)] }, "5h").id, "5h", "a challenger within 10pp does not flip the lead");
+  assert.equal(quotaLeadWindow({ windows: [w5(40), w7(55)] }, "5h").id, "7d", "a challenger 10pp+ above the lead wins");
+  assert.equal(quotaLeadWindow({ windows: [w5(89), w7(90)] }, "5h").id, "7d", "a challenger crossing 90% wins regardless of the margin");
+  assert.equal(quotaLeadWindow({ windows: [w5(92), w7(93)] }, "5h").id, "5h", "above the alert line near ties keep the lead");
+  assert.equal(quotaLeadWindow({ windows: [w5(95), w7(100)] }, "5h").id, "7d", "an exhausted window always leads");
+  assert.equal(quotaLeadWindow({ windows: [w5(80), w7(60)] }, "5h").id, "5h", "the incumbent keeps the lead when it is already the highest");
+}
+
+// --- usage view helpers: family ancestry, family summary, turn blocks, treemap ----
+{
+  const calls = [{ id: "root", parentSession: null }, { id: "c1", parentSession: "root" }, { id: "c2", parentSession: "root" }, { id: "g1", parentSession: "c1" }, { id: "other", parentSession: "x" }];
+  assert.deepEqual(usageFamilyOf(calls, "root").map((r) => r.id), ["c1", "c2", "g1"], "descendants BFS, root excluded");
+  assert.deepEqual(usageFamilyOf(calls, "missing").map((r) => r.id), [], "no children, no rows");
+  const sep = String.fromCharCode(0);
+  const mk = `zai-coding-cn${sep}glm-5.3-flash`;
+  const rec = {
+    id: "root", createdAt: 1000, lastAt: 5000,
+    byDay: { "2026-12-15": { input: 10, output: 5, cacheRead: 100, cacheWrite: 0 } },
+    modelsByDay: { "2026-12-15": { [mk]: { input: 10, output: 5, cacheRead: 100, cacheWrite: 0 } } },
+    tiersByDay: { "2026-12-15": { [mk]: { input: { peak: 10, offpeak: 0 }, output: { peak: 5, offpeak: 0 }, cacheRead: { peak: 100, offpeak: 0 }, cacheWrite: { peak: 0, offpeak: 0 } } } },
+    turnsByDay: { "2026-12-15": 2 },
+    hoursByDay: { "2026-12-15": { "09": { [mk]: { input: 10, output: 5, cacheRead: 100, cacheWrite: 0 } } } },
+    toolHistogramByDay: { "2026-12-15": { read: 3, bash: 1 } },
+    auxByDay: { "2026-12-15": { search: { peak: 1, offpeak: 2 }, timelineReports: 1 } },
+  };
+  const sum = usageFamilySummary([rec]);
+  assert.equal(sum.total, 115, "family summary sums all token kinds");
+  assert.equal(sum.tokens.cacheRead, 100);
+  assert.equal(sum.models.length, 1, "one model row");
+  assert.equal(sum.models[0].provider, "zai-coding-cn", "model key split into provider");
+  assert.equal(sum.models[0].peak.cacheRead, 100, "tier split survives the merge");
+  assert.equal(sum.turns, 2);
+  assert.deepEqual(sum.days, [{ day: "2026-12-15", total: 115 }]);
+  assert.equal(sum.hours[9].cacheRead, 100, "hour bucket lands at 09");
+  assert.deepEqual(sum.tools, [{ name: "read", count: 3 }, { name: "bash", count: 1 }], "tool histogram sorted");
+  assert.equal(sum.aux.search, 3, "aux counts add both tiers");
+  assert.equal(sum.firstDay, "2026-12-15");
+  const fam = usageFamilySummary([rec, { ...rec, id: "c1", byDay: { "2026-12-15": { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, tiersByDay: {}, turnsByDay: { "2026-12-15": 1 }, hoursByDay: {}, toolHistogramByDay: {}, auxByDay: {} }]);
+  assert.equal(fam.total, 1115, "family total adds a child record in");
+  assert.equal(fam.turns, 3, "family turns add up");
+
+  const evs = [{ t: 10, i: 1, o: 0, cr: 0, cw: 0, key: "a" }, { t: 20, i: 2, o: 0, cr: 0, cw: 0, key: "b" }, { t: 30, i: 0, o: 0, cr: 0, cw: 0, key: "b" }, { t: 40, i: 5, o: 0, cr: 0, cw: 0, key: "a" }];
+  const tblocks = usageTurnBlocks(evs, [{ start: 1, end: 15, preview: "p1" }, { start: 16, end: 35, preview: null }]);
+  assert.equal(tblocks.length, 2, "a block per turn");
+  assert.equal(tblocks[0].total, 1, "first turn owns only its event");
+  assert.equal(tblocks[0].topKey, "a");
+  assert.equal(tblocks[1].total, 2, "second turn sums its events");
+  assert.equal(tblocks[1].topKey, "b");
+  assert.equal(tblocks[1].preview, null);
+  assert.deepEqual(tblocks[0].tokens, { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 }, "turn tokens break down by type");
+  assert.deepEqual(tblocks[1].tokens, { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(tblocks[0].models, [{ key: "a", total: 1, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 }], "turn model mix ranks its models with their token split");
+  assert.deepEqual(tblocks[1].models, [{ key: "b", total: 2, input: 2, output: 0, cacheRead: 0, cacheWrite: 0 }]);
+  assert.equal(tblocks[1].calls, 2, "turn counts its usage events");
+
+  const tm = usageTreemap([{ key: "a", value: 3 }, { key: "b", value: 1 }]);
+  assert.equal(tm.length, 2, "treemap gives a rect per positive value");
+  assert.ok(Math.abs(tm.reduce((s, r) => s + r.w * r.h, 0) - 1) < 1e-9, "treemap covers the unit square");
+  assert.ok(Math.abs(tm.find((r) => r.key === "a").w * tm.find((r) => r.key === "a").h - 0.75) < 1e-9, "area is proportional to value");
+  assert.equal(usageTreemap([{ key: "z", value: 0 }]).length, 0, "zero values drop out");
+}
+
+// --- curve viewport math (usage page zoom) ----------------------------------
+{
+  const minT = 0;
+  const maxT = 100_000;
+  const minSpan = 1000;
+
+  assert.deepEqual(curveClampWindow(10, 20, minT, maxT, minSpan), { from: 10, to: 1010, span: 1000 },
+    "a span below the floor is lifted to minSpan");
+  const wide = curveClampWindow(-500, maxT + 500, minT, maxT, minSpan);
+  assert.equal(wide.from, minT, "the clamped window never starts before the timeline");
+  assert.equal(wide.to, maxT, "…and never ends after it");
+  assert.equal(wide.span, maxT - minT, "the full span is the ceiling");
+
+  // Anchor invariant: the instant under the pointer keeps its pixel ratio.
+  const from = 20_000;
+  const to = 40_000;
+  for (const ratio of [0, 0.25, 0.5, 0.7, 1]) {
+    const before = from + ratio * (to - from);
+    const next = curveAnchorZoom(from, to, ratio, 0.5, minT, maxT, minSpan);
+    const after = next.from + ratio * (next.to - next.from);
+    assert.ok(Math.abs(after - before) < 1e-6, `zoom-in keeps the instant at ratio ${ratio}`);
+    const out = curveAnchorZoom(from, to, ratio, 2, minT, maxT, minSpan);
+    const afterOut = out.from + ratio * (out.to - out.from);
+    assert.ok(Math.abs(afterOut - before) < 1e-6, `zoom-out keeps the instant at ratio ${ratio}`);
+  }
+  const floored = curveAnchorZoom(from, to, 0.5, 0.0001, minT, maxT, minSpan);
+  assert.equal(floored.span, minSpan, "the zoom floor survives the anchor math");
+  const clampedAnchor = curveAnchorZoom(0, 1000, 0.5, 1000, minT, maxT, minSpan);
+  assert.ok(clampedAnchor.from >= minT && clampedAnchor.to <= maxT, "the anchored result stays inside the timeline");
+
+  // Weak snap: only turn starts inside the pixel radius win.
+  const turns = [{ start: 5000 }, { start: 9000 }];
+  assert.equal(curveSnapToTurns(5100, turns, 100_000, 1000, 8), 5000, "a near turn start snaps");
+  assert.equal(curveSnapToTurns(6000, turns, 100_000, 1000, 8), 6000, "a far instant keeps its exact time");
+  assert.equal(curveSnapToTurns(8920, turns, 100_000, 1000, 8), 9000, "the nearest turn wins");
+  assert.equal(curveSnapToTurns(6000, turns, 100_000, 0, 8), 6000, "a zero-width curve never snaps");
+
+  // Gesture outcomes: click-on-break removes, drag selects (no break), plain click places.
+  const minSpanMs = 1000;
+  assert.equal(curvePointerAction({ movedPx: 2, spanMs: 0, breakHit: true, minSpanMs }), "removeBreak", "a click on a break line removes it");
+  assert.equal(curvePointerAction({ movedPx: 60, spanMs: 4000, breakHit: true, minSpanMs }), "zoomSelection", "dragging from a break line selects instead of removing");
+  assert.equal(curvePointerAction({ movedPx: 60, spanMs: 4000, breakHit: false, minSpanMs }), "zoomSelection", "a wide-enough drag zooms to the band");
+  assert.equal(curvePointerAction({ movedPx: 60, spanMs: 400, breakHit: false, minSpanMs }), "none", "a too-short band is a no-op");
+  assert.equal(curvePointerAction({ movedPx: 2, spanMs: 0, breakHit: false, minSpanMs }), "placeBreak", "a plain click weakly snaps and places a break");
+  assert.equal(curvePointerAction({ movedPx: 20, spanMs: 4000, breakHit: false, minSelectPx: 30, minSpanMs }), "none", "a band below the select radius is a no-op");
+
+  // Hysteresis: enter is strict, exit is loose, and the band in between stays.
+  assert.equal(curveZoomThreshold(970, 1000, false), "enter", "≤0.98 of the turn enters focus");
+  assert.equal(curveZoomThreshold(1000, 1000, false), "stay", "just over the enter threshold stays out");
+  assert.equal(curveZoomThreshold(1180, 1000, true), "stay", "inside the exit band stays focused");
+  assert.equal(curveZoomThreshold(1181, 1000, true), "exit", "past 1.18 of the turn exits focus");
+  assert.equal(curveZoomThreshold(2000, 1000, false), "stay", "a wide window never enters");
+  assert.equal(curveZoomThreshold(500, 0, false), "stay", "degenerate spans stay");
+  assert.ok(CURVE_ZOOM_ENTER < CURVE_ZOOM_EXIT, "the hysteresis band is non-empty");
+  assert.equal(CURVE_ZOOM_ENTER, 0.98, "the enter threshold keeps its contract value");
+  assert.equal(CURVE_ZOOM_EXIT, 1.18, "the exit threshold keeps its contract value");
+}
+
+// --- idle-gap compression (usage curve display) ------------------------------
+{
+  const H = 60 * 60 * 1000;
+  const ev = (t) => ({ t });
+  const events = [
+    ev(0), ev(10 * 60_000), ev(20 * 60_000),      // 00:00–00:20 active burst
+    ev(9 * H), ev(9 * H + 10 * 60_000),           // ← one long idle night before this pair
+    ev(9 * H + 30 * 60_000),                      // 20-min pause (below threshold, not a gap)
+  ];
+  const gaps = curveGaps(events);
+  assert.equal(gaps.length, 1, "only the ≥30m stretch is a gap");
+  assert.equal(gaps[0].from, 20 * 60_000, "the gap starts at the last event before the pause");
+  assert.equal(gaps[0].to, 9 * H, "…and ends at the first event after it");
+  assert.equal(gaps[0].gap, 9 * H - 20 * 60_000, "the gap length is the idle span");
+  assert.equal(curveGaps(events, 9 * H).length, 0, "a larger threshold finds no gap");
+
+  // Threshold boundary: exactly 30m compresses, 29m59s does not.
+  const boundary = [ev(0), ev(CURVE_IDLE_GAP_MS)];
+  assert.equal(curveGaps(boundary).length, 1, "=30m is a gap");
+  assert.equal(curveGaps([ev(0), ev(CURVE_IDLE_GAP_MS - 1)]).length, 0, "<30m is not a gap");
+  assert.equal(curveGaps([]).length, 0, "no events → no gaps");
+  assert.equal(curveGaps([ev(5)]).length, 0, "one event → no gaps");
+
+  const minT = 0;
+  const maxT = 9 * H + 30 * 60_000 + 60_000;
+  const map = curveGapMap(minT, maxT, gaps, 100);
+  assert.equal(map.gapPieces.length, 1, "one compressed piece per gap");
+  assert.ok(Math.abs(map.totalU - ((maxT - minT) - gaps[0].gap + 100)) < 1e-9, "display length = active span + one band per gap");
+  // No gaps → identity mapping.
+  const identity = curveGapMap(minT, maxT, [], 100);
+  assert.equal(identity.toU(maxT), maxT - minT, "without gaps the display length is the real span");
+  assert.equal(identity.toT(1234), 1234, "…and the inverse is the identity");
+  // Roundtrips: u→t→u and t→u→t are exact across every landmark.
+  for (const t of [0, 1, 10 * 60_000, 20 * 60_000, 5 * H, gaps[0].from + 1, 9 * H - 1, 9 * H, 9 * H + 10 * 60_000, maxT]) {
+    const u = map.toU(t);
+    assert.ok(Number.isFinite(u) && u >= 0 && u <= map.totalU, `toU(${t}) stays inside the display range`);
+    assert.ok(Math.abs(map.toT(u) - t) < 1e-3, `t→u→t roundtrips at ${t}`);
+  }
+  for (const u of [0, 50, 99.5, 100, 101, map.totalU]) {
+    assert.ok(Math.abs(map.toU(map.toT(u)) - u) < 1e-3, `u→t→u roundtrips at ${u}`);
+  }
+  // Monotonic (strictly increasing display position) across the whole span.
+  let prev = -1;
+  for (let t = 0; t <= maxT; t += (maxT / 200)) {
+    const u = map.toU(t);
+    assert.ok(u > prev, `toU stays increasing at t=${t}`);
+    prev = u;
+  }
+  // Multiple gaps each get their own band; active lengths are conserved.
+  const twoGapsEvents = [ev(0), ev(10 * 60_000), ev(5 * H), ev(5 * H + 10 * 60_000), ev(12 * H)];
+  const two = curveGapMap(0, 12 * H, curveGaps(twoGapsEvents), 50);
+  assert.equal(two.gapPieces.length, 2, "two gaps → two bands");
+  const activeReal = (10 * 60_000) + (10 * 60_000);
+  assert.ok(Math.abs(two.totalU - (activeReal + 2 * 50)) < 1e-9, "display length conserves active time plus both bands");
+	assert.equal(CURVE_IDLE_GAP_MS, 30 * 60 * 1000, "the idle threshold keeps its confirmed default");
+  // 不显示闲置用同一个映射把宽度设 0：空档彻底消失，不再有窄带/斜纹。
+  const zero = curveGapMap(minT, maxT, gaps, 0);
+  assert.ok(Math.abs(zero.totalU - ((maxT - minT) - gaps[0].gap)) < 1e-9, "width 0 removes the idle stretch from the display length");
+  assert.equal(zero.toU(gaps[0].from + 1), zero.toU(gaps[0].from), "every instant inside a hidden idle span maps to one display point");
+  assert.equal(Number.isFinite(zero.toT(zero.toU(gaps[0].from))), true, "the zero-width map still has a finite inverse");
+}
+
+// --- conversation-inactive spans (the gray band's ≥5-minute floor) ----------
+{
+  const M = 60 * 1000;
+  assert.equal(CURVE_IDLE_MIN_MS, 5 * M, "the inactive band floor is five minutes");
+  const turns = [{ start: 0 }];
+  const events = [{ t: 30 * M }, { t: 33 * M }];
+  const spans = curveIdleSpans(turns, events);
+  assert.deepEqual(spans, [{ from: 0, to: 30 * M }], "a five-minute-plus quiet stretch becomes an inactive span");
+  assert.deepEqual(curveIdleSpans(turns, [{ t: 0 }, { t: 5 * M - 1 }]), [], "shorter than five minutes is not painted");
+  assert.deepEqual(curveIdleSpans([], [{ t: 0 }, { t: 5 * M }]), [{ from: 0, to: 5 * M }], "exactly five minutes is the floor");
+  // Running-subagent / step activity supplied by the caller breaks the idle gap.
+  assert.deepEqual(curveIdleSpans(turns, events, CURVE_IDLE_MIN_MS, [4 * M, 8 * M, 12 * M, 16 * M, 20 * M, 24 * M, 28 * M]).length, 0,
+    "extra activity instants (subagent usage / step starts) split the span");
+  // 「不显示闲置」还要抹掉不达五分钟门槛的回合间空档：截图里 2–4 分钟的
+  // 回合间空白同样会被读成“还有闲置”。includeTurnGaps 把这些全部补进
+  // 未激活区间（并合并重叠的回合窗口），不改变默认的未激活判定。
+  const twoTurns = [{ start: 0, end: 10 * M }, { start: 12 * M, end: 20 * M }];
+  const busyEvents = [0, 4, 8, 10, 12, 16, 20].map((m) => ({ t: m * M }));
+  assert.deepEqual(curveIdleSpans(twoTurns, busyEvents), [], "default inactive spans still honour the five-minute floor");
+  assert.deepEqual(
+    curveIdleSpans(twoTurns, busyEvents, CURVE_IDLE_MIN_MS, [], { includeTurnGaps: true, minT: 0, maxT: 22 * M }),
+    [{ from: 10 * M, to: 12 * M }, { from: 20 * M, to: 22 * M }],
+    "includeTurnGaps hides every positive turn gap, not only the >=5m ones",
+  );
+  assert.deepEqual(
+    curveIdleSpans([{ start: 0, end: 10 * M }, { start: 2 * M, end: 12 * M }, { start: 15 * M, end: 20 * M }], busyEvents.slice(0, 5), CURVE_IDLE_MIN_MS, [], { includeTurnGaps: true, minT: 0, maxT: 20 * M }),
+    [{ from: 12 * M, to: 15 * M }],
+    "overlapping (family) turn windows merge before gap detection (only the one real gap remains)",
+  );
+}
+
+// --- dp_uvBars time-range → turn-aligned curve window ------------------------
+{
+  const turns = [{ start: 100, end: 200 }, { start: 300, end: 500 }, { start: 700, end: 900 }];
+  assert.deepEqual(curveExpandToTurns(120, 140, turns), { from: 100, to: 200 }, "a range inside one turn expands to that whole turn");
+  assert.deepEqual(curveExpandToTurns(150, 350, turns), { from: 100, to: 500 }, "a range cutting two turns rounds out to both");
+  assert.deepEqual(curveExpandToTurns(210, 290, turns), { from: 210, to: 290 }, "a range in the gap before a turn stays put");
+  assert.deepEqual(curveExpandToTurns(350, 150, turns), { from: 100, to: 500 }, "reversed ranges are normalised before expanding");
+  assert.deepEqual(curveExpandToTurns(0, 50, turns), { from: 0, to: 50 }, "a range with no overlapping turn passes through");
 }
 
 console.log("view-test: all assertions passed");

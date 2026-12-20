@@ -85,10 +85,18 @@ assert.deepEqual(missingExternal, [],
 // the authoritative ctx.sessions retainInfo(mainView) query — the seat is
 // gone from this ledger on purpose (the prune check below enforces it
 // stays gone).
+// 2026-12-16: conversation.view added (the 用量 session-view tab) —
+// grep-verified in the 0.3.0-rc.2 npx checkout (dsh-client-ui-conversation);
+// the live slot tree shows the chat / trajectory / stats occupants.
+// 2026-12-17: conversation.session.header.actions added for the zero-render
+// usage-jump listener (it needs the conversation store seat from the same
+// conversation.session entry); declared in the same 0.3.0-rc.2 package.
 const SEAT_LEDGER = {
 	"settings.section": ["0.2.0-rc.2", "0.1.7-alpha.2", "0.1.0-rc.7"],
 	"settings.general.item": ["0.2.0-rc.2", "0.1.7-alpha.2", "0.1.0-rc.7"],
 	"conversation.chat.commandview": ["0.2.0-rc.2", "0.1.7-alpha.2", "0.1.0-rc.7"],
+	"conversation.view": ["0.3.0-rc.2"],
+	"conversation.session.header.actions": ["0.3.0-rc.2"],
 	"sidebar.footer.action": ["0.2.0-rc.2", "0.1.7-alpha.2", "0.1.0-rc.7"],
 	"shell.overlay": ["0.2.0-rc.2", "0.1.7-alpha.2", "0.1.0-rc.7"],
 	"plugins.row.config": ["0.2.0-rc.2", "0.1.7-alpha.2"],

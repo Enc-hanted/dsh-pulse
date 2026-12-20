@@ -6,14 +6,50 @@
  * Class-C (no query API) providers never enter the quick display.
  */
 
-import { localDay, shiftDay, splitModelKey } from "./keys.js";
-import { isOfficialProvider } from "./routes.js";
+import { localDay, shiftDay, splitModelKey } from "../pricing/keys.js";
+import { isOfficialProvider } from "../pricing/model-routes.js";
 
 /** The warn threshold every quick-display face shares — the footer's ring,
  *  the tip's lead number and window bars, the TUI strip's color. One
  *  constant so the three faces cannot drift apart on what "near exhaustion"
  *  means. */
 export const FOOT_WARN_PCT = 80;
+
+/** The quick display's attention line: a lead window at or above this used
+ *  share raises the dot. Same rule on both faces. */
+export const FOOT_ALERT_PCT = 90;
+
+/** Percentage points a challenger must beat the current lead window by
+ *  before the lead switches — stops a near tie from flipping between polls. */
+export const FOOT_LEAD_MARGIN = 10;
+
+/**
+ * The window that is actually the binding constraint for a subscription:
+ * the most-used window (lowest remaining), not the shortest one.
+ * A window with no usable usedPct is skipped; all unusable → null.
+ *
+ * `previousId` is the window shown last time. With it the switch is
+ * hysteretic: the challenger must beat the current lead by FOOT_LEAD_MARGIN
+ * points, unless the current lead is below the alert line and the challenger
+ * reaches it, or the challenger is exhausted (>= 100). Ties keep the lead.
+ *
+ * @param {{windows?: Array<{id: string, usedPct: number|null, windowMs?: number|null}>}|null|undefined} entry
+ * @param {string|null} [previousId]
+ * @returns {{id: string, usedPct: number, windowMs?: number|null}|null}
+ */
+export function quotaLeadWindow(entry, previousId = null) {
+  const windows = (Array.isArray(entry?.windows) ? entry.windows : [])
+    .filter((w) => w !== null && typeof w === "object" && Number.isFinite(w.usedPct));
+  if (windows.length === 0) return null;
+  const best = windows.reduce((a, b) => (b.usedPct > a.usedPct || (b.usedPct === a.usedPct && (b.windowMs ?? 0) > (a.windowMs ?? 0)) ? b : a));
+  if (previousId === null || previousId === undefined) return best;
+  const prev = windows.find((w) => w.id === previousId) ?? null;
+  if (prev === null || prev === best) return best;
+  if (best.usedPct >= 100) return best;
+  if (prev.usedPct < FOOT_ALERT_PCT && best.usedPct >= FOOT_ALERT_PCT) return best;
+  if (best.usedPct - prev.usedPct >= FOOT_LEAD_MARGIN) return best;
+  return prev;
+}
 
 /** Resolve the displayed source: `{kind: "official", balance}` or
  *  `{kind: "quota", route, entry}`; null when nothing answers. An explicit

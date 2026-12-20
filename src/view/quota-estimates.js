@@ -5,7 +5,7 @@
  * the bundle cannot import node-side modules.
  */
 
-import { splitModelKey } from "./keys.js";
+import { dayStart, splitModelKey } from "../pricing/keys.js";
 
 const QUOTA_DAY_MS = 86400000;
 
@@ -23,12 +23,9 @@ const QUOTA_HOUR_MS = 3600000;
  * @property {Object.<string, Object.<string, Object.<string, any>>>} [hoursByDay] - day → `HH` → model → tokens.
  */
 
-/** Local midnight (epoch ms) of a `YYYY-MM-DD` day key (view-model copy of
- *  the host aggregate helper; the bundle cannot import node-side modules). */
-export function quotaDayStart(day) {
-  const [y, m, d] = String(day).split("-").map(Number);
-  return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
-}
+/** Local midnight (epoch ms) of a `YYYY-MM-DD` day key — `keys.js`'s
+ *  `dayStart` under its quota-surface name. */
+export const quotaDayStart = dayStart;
 
 /** Sum one per-day/per-hour model map's entries belonging to one provider
  *  route. Model keys are `provider\0model` composites; legacy bare ids carry

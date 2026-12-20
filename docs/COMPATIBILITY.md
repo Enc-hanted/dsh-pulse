@@ -15,7 +15,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 | 组件 | 支持范围 | 备注 |
 | --- | --- | --- |
-| dsh 宿主 | `>=0.2.0-rc.2 <0.3` | 整个 0.2.x 系列，含预发布；不支持 0.1.x |
+| dsh 宿主 | `>=0.2.0-rc.2 <0.4` | 覆盖 0.2.x 与 0.3.x 系列，含预发布；不支持 0.1.x |
 | Node.js | `>=22.19` | |
 | Web 前端 | 完整面板 + 会话浮层 | 客户端侧声明 `platform: "web"` |
 | dsh-tui（可选） | `>=0.13.0 <0.17`，已在 0.16.1 上验证 | 独立的第三方终端前端，需单独安装 |
@@ -27,7 +27,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 ## 地板是如何求值的
 
-`engines.dsh` 存在时以它为准：dsh 的插件兼容性检查（`dsh-app-boot`）求值 `satisfies(version, range, { includePrerelease: true })`，如果插件声明了 `engines.dsh`，就由这个判定单独决定，peer 范围被忽略。早于 `engines.dsh` 的旧内核只检查 peer 范围。两条路径都靠声明 `>=0.2.0-rc.2 <0.3` 满足，所以一个地板就能覆盖运行 0.2.0-rc.2、0.2.1-rc.2 与 0.2.1-alpha.5 的宿主。
+`engines.dsh` 存在时以它为准：dsh 的插件兼容性检查（`dsh-app-boot`）求值 `satisfies(version, range, { includePrerelease: true })`，如果插件声明了 `engines.dsh`，就由这个判定单独决定，peer 范围被忽略。早于 `engines.dsh` 的旧内核只检查 peer 范围。两条路径都靠声明 `>=0.2.0-rc.2 <0.4` 满足，所以一个地板就能覆盖运行 0.2.x 与 0.3.x（含预发布）的宿主。注意 `<0.3` 这种上界不会放行 `0.3.0-alpha.1`：预发布版本在 semver 上属于 `0.3.0` 的预发布，需要显式把上界放到 `<0.4`，或者用 `^0.3.0-alpha.1` 这样的下界写法。
 
 > **为什么不用单点地板？** 用 `>=0.2.1-alpha.5` 做地板会让 dsh-tui 内核（当时是 0.2.0-rc.2）以 `skipping profile bundle "dsh-pulse"` 拒绝整个 bundle。web 和 dsh-tui 是两个不同的内核；地板必须描述整个系列，而不是某一个正在运行的副本。
 
@@ -37,7 +37,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 - **Store 引擎**（`dsh-client-store`）：以特性探测 + try/catch 加载；没有它时，实时侧栏同步、设置页席位与 store 支撑的仪表盘退场，普通仪表盘照常工作。
 - **设置代际**：插件按结构探测两代，经典 `SettingsProvider`（任意 `register` 且参数个数 ≥ 2，包括第一代 `register/describe/update` 形态）或 0.1.7+ 的 `SettingsForms` 版本。经典宿主写入独立命名空间；0.1.7+ 宿主寻址插件条目并带版本守卫（过期写入返回 HTTP 409）。
-- **投影缓存代际**：自 0.1.7 起插件只注册一种投影形态，并自己走消费者阶梯：重建时用 `coldSnapshot(meta, inheritedEventCount, events)`，会话从未播种时走零 I/O 的 `cachedSnapshot` 行。形态不匹配会触发启动断言失败，并让 `/pulse/stats` 返回 503，不会静默返回空仪表盘。`inheritedEventCount` 之前的事件是分叉会话从父会话拷来的继承前缀，折叠一律跳过，用量归父会话（`session/title` 例外，只作显示名）；会话详情与 TUI 同一口径。
+- **投影缓存代际**：自 0.1.7 起插件只注册一种投影形态，并自己走消费者阶梯。0.2.x 宿主用 `sessionProjectionCache.cachedSnapshot(meta, keys)` 读零 I/O 行，重建时用 `coldSnapshot(meta, inheritedEventCount, events)`；0.3+ 宿主的缓存只提供身份校验后的 checkpoint 行，插件改用 `sessionProjections.getProjectionsFromCache(header, keys)`，缺行时通过 `ctx.sessionData.open(id, { mode: "read" })` + `getProjections(data)` 冷读。两代形态都不匹配会触发启动断言失败，并让 `/pulse/stats` 返回 503，不会静默返回空仪表盘。`inheritedEventCount` 之前的事件是分叉会话从父会话拷来的继承前缀，折叠一律跳过，用量归父会话（`session/title` 例外，只作显示名）；会话详情与 TUI 同一口径。
 - **数据卡存储**：导入/拉取的覆盖卡存进宿主的 `storageDomain`；读取失败或卡无效时启动日志留一行并回落内置卡，`/pulse/stats` 照常应答；宿主没有存储设施时覆盖只在本次会话内生效。拉取源必须是 http(s)，http 仅接受环回地址。
 - **插件管理器与设置席位**：每个 factory 注册与每个宿主席位独立拒绝；宿主拒绝一个未知槽位不会影响其他席位。
 - **客户端席位**：扩展按席位注册，带 warn-once 降级；崩溃的第三方仪表盘面板只移除自身。
@@ -46,8 +46,8 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 两条断言把接缝变化变成明确的失败：
 
-- **护栏 B**：启动时的形状断言，`coldSnapshot` 的参数个数须 ≥ 3，`cachedSnapshot` 须为 2；否则插件记录不匹配，`/pulse/stats` 返回 503（界面显示失败状态，不会静默留白）。
-- **护栏 C**：针对*真实* `SessionProjectionCache` 原型的测试，宿主测试所用的桩不会悄悄偏离已安装的接缝包。
+- **护栏 B**：启动时的形状断言。0.2.x 宿主检查 `coldSnapshot` 参数个数 ≥ 3 且 `cachedSnapshot` 为 2；0.3+ 宿主检查 `sessionProjections.getProjectionsFromCache` 与 `sessionData.open` 同时存在。否则插件记录不匹配，`/pulse/stats` 返回 503（界面显示失败状态，不会静默留白）。
+- **护栏 C**：针对*真实*接缝原型的测试，按 dev 树安装的一代分支断言：0.2 形状（`coldSnapshot`/`cachedSnapshot` 的参数个数）或 0.3 形状（`checkpointRowsFor`/`checkpointRowsForHeader`，加上投影 registry 的 `getProjections`/`getProjectionsFromCache`）。dev 树精确钉住 `0.3.0-rc.2` 一整族接缝包——0.3 起投影 registry 不再随缓存包以 peer 传入，改为显式 devDependency——宿主测试所用的桩不会悄悄偏离已安装的接缝包。
 
 ## 终端面（dsh-tui）
 
@@ -74,7 +74,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 **v0.6.0+ 仅支持 dsh ≥ 0.2.0-rc.2（Node ≥ 22.19）；0.1.x 系列已退役。** v0.4.4 及更早在 0.1.5-rc.3 上以经典注册验证过；v0.4.5 的代际启发式曾误路由 0.1.5–0.1.6 经典线，v0.6.0 起改为结构探测。要点：
 
-- **投影与缓存**：自 0.1.2-rc 起由插件自行走消费者阶梯，未播种会话走零 I/O 的 `cachedSnapshot` 行（0.1.7 前按显式截断、之后按 header 身份），否则 `readSession` + 同步 `coldSnapshot`；更旧的宿主用缓存自带的异步 `coldSnapshot(id)`（按参数个数识别）。
+- **投影与缓存**：自 0.1.2-rc 起由插件自行走消费者阶梯。0.2.x 的未播种会话走零 I/O 的 `cachedSnapshot` 行（0.1.7 前按显式截断、之后按 header 身份），否则 `readSession` + 同步 `coldSnapshot`；0.3+ 改用 `sessionProjections.getProjectionsFromCache`，缺行时通过 `sessionData.open(id, { mode: "read" })` + `getProjections(data)` 冷读，不再依赖已删除的缓存值门面。
 - **设置**：按结构探测两代。经典 `SettingsProvider`（`register` 参数 ≥ 2）写独立命名空间；0.1.7+ 寻址条目 id 并带版本守卫（过期写入 409）。宿主设置页直接消费 schemastery `Config`，字段级校验归宿主；插件自己的浮层设置页手工校验草稿，是有意的取舍。
 - **客户端**：0.1.7 图标改名已桥接；仪表盘 factory 仅在 `slots.registerFactory` 存在处注册；store 引擎缺席时实时同步退场，普通仪表盘照常。
 - 旧包根 `dsh-plugin.json` 已在 v0.6.1 移除：它从未被受支持的挂载路径消费，C-070 回退即预期路径。

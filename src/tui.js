@@ -51,14 +51,18 @@
  * soft-probes + degrades every one of them (#183 discipline).
  *
  * Layout: ./tui/data.js (folds + pricing + honesty), ./tui/draw.js (terminal
- * primitives), ./tui/scene.js (components + wiring). This module is the
- * plugin surface: name/inject/apply plus the test-locked re-exports.
+ * primitives), ./tui/scene.js (theme/picker/help), ./tui/scene-app.js (state
+ * machine + keyboard + apply wiring), ./tui/calendar-view.js and
+ * ./tui/day-view.js (views), ./tui/csv-export.js (export rows + write).
+ * This module is the plugin surface: name/inject/apply plus the
+ * test-locked re-exports.
  */
 
-import { apply } from "./tui/scene.js";
+import { apply } from "./tui/scene-app.js";
 
 export { apply };
-export { cursorStep, resolveTheme } from "./tui/scene.js";
+export { cursorStep } from "./tui/scene-app.js";
+export { resolveTheme } from "./tui/scene.js";
 
 export const name = "pulse-tui";
 

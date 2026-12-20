@@ -11,7 +11,7 @@ import { localDay, pulseProjectionDefinition, PULSE_STATE_VERSION } from "../src
 import { specAdapter } from "../src/quota-adapters/spec-engine.js";
 import { createQuotaService } from "../src/quota-service.js";
 import { displayAmount } from "../src/view.js";
-import { SEED_CARD, resetCard } from "../src/pricing-facts.js";
+import { SEED_CARD, resetCard } from "../src/pricing/facts.js";
 import { VOLATILE_KEYS } from "../src/host/config-schema.js";
 import { SessionProjectionCache } from "@deepseek-ai/dsh-session-projection-cache";
 
@@ -34,8 +34,10 @@ const daysAgo = (n) => localDay(noon(-n));
  *  `coldSnapshot(session, cut, events)`) — the 0.2.1 floor dropped every
  *  older generation. `deferSettings` queues
  *  the inject callback instead of running it at apply time, simulating a
- *  settings service that mounts after the plugin. */
-function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCredentials = false, withStorageDomain = false, seamBroken = false, withQuota = false }) {
+ *  settings service that mounts after the plugin. `seamGeneration: "0.3"`
+ *  swaps the cache stub for the 0.3 checkpoint-row shape and mounts a
+ *  `sessionData` read seam, so the new read ladder is exercised as well. */
+function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCredentials = false, withStorageDomain = false, seamBroken = false, withQuota = false, seamGeneration = "0.2" }) {
   const routes = [];
   const commands = [];
   const coldReads = [];
@@ -91,6 +93,16 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
     close: async () => {},
   };
   const fakeStorageDomain = { open: async (spec) => (spec?.name === "pulse_quota" ? fakeQuotaDomain : spec?.name === "pulse_card" ? fakeCardDomain : fakeDomain) };
+  const fakeSessionData = {
+    open: async (id) => {
+      if (id === "broken1") throw new Error("no persisted log");
+      return {
+        id,
+        inheritedEventCount: id === "cold1" ? 3 : 0,
+        close: async () => {},
+      };
+    },
+  };
 
   const liveValues = {
     pulseUsage: {
@@ -241,11 +253,26 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
           : []),
   };
 
+  const fakeSessionProjections = {
+    register: (definition) => { registeredUnit = definition; registerCount += 1; return () => {}; },
+    snapshot: (session) => ({ asOfSeq: 5, values: session.id === "live1" ? liveValues : {} }),
+  };
+  if (seamGeneration === "0.3") {
+    fakeSessionProjections.getProjectionsFromCache = (header, keys) => {
+      fastReads.push(header.id);
+      if (header.isSeeded !== false) return undefined;
+      if (keys !== undefined && !keys.includes("pulseUsage")) return undefined;
+      const values = coldRows.get(header.id);
+      return values === undefined ? undefined : { asOfSeq: 4, values };
+    };
+    fakeSessionProjections.getProjections = (subject) => ({
+      asOfSeq: 4,
+      values: subject?.id === "cold1" ? coldValues : {},
+    });
+  }
+
   const ctx = {
-    sessionProjections: {
-      register: (definition) => { registeredUnit = definition; registerCount += 1; return () => {}; },
-      snapshot: (session) => ({ asOfSeq: 5, values: session.id === "live1" ? liveValues : {} }),
-    },
+    sessionProjections: fakeSessionProjections,
     sessionQuery: {
       listSessions: async () => {
         listCalls += 1;
@@ -297,6 +324,11 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
         if (id === "broken1") throw new Error("no persisted log");
         return { asOfSeq: 4, values: id === "cold2" ? cold2Values : coldValues };
       },
+    } : seamGeneration === "0.3" ? {
+      // The 0.3 cache surface: identity-checked checkpoint rows only; the
+      // old cachedSnapshot/coldSnapshot value facades are deliberately gone.
+      checkpointRowsFor: () => undefined,
+      checkpointRowsForHeader: () => undefined,
     } : {
       // The supported generation (0.1.7+): `cachedSnapshot(meta, keys)`
       // matches stored rows by header-borne lifecycle identity, and
@@ -319,6 +351,7 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
     get: (name) => {
       if (name === "credentials" && withCredentials) return fakeCredentials;
       if (name === "storageDomain" && withStorageDomain) return fakeStorageDomain;
+      if (name === "sessionData" && seamGeneration === "0.3") return fakeSessionData;
       return null;
     },
     effect: (fn) => { const disposer = fn(); return () => { if (typeof disposer === "function") disposer(); }; },
@@ -388,6 +421,7 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
     seedQuotaSnapshots: (snapshots) => { quotaState = { snapshots }; },
     fetchCalls,
     formCalls,
+    breakFormsUpdate: (error) => { fakeForms.update = async () => { throw error; }; },
     formValue: () => {
       const row = formRows.find((entry) => entry.ns === "pulse");
       return row === undefined ? null : { ...row.value };
@@ -496,6 +530,18 @@ const cold2 = wide.sessions.find((s) => s.id === "cold2");
 assert.equal(cold2.project, "other");
 assert.equal(cold2.day, daysAgo(6));
 assert.deepEqual(cold2.byDay[daysAgo(6)], { input: 20, output: 5, cacheRead: 100, cacheWrite: 0 });
+
+// --- dsh 0.3 projection-cache generation: rows + sessionData cold reads ------
+{
+  const next = makeCtx({ withSettings: false, seamGeneration: "0.3" });
+  apply(next.ctx, config);
+  assert.equal(next.logErrors.length, 0, "the 0.3 seam passes guardrail B");
+  const nextStats = JSON.parse((await next.serve("/pulse/stats?days=8")).body);
+  assert.equal(nextStats.sessions.length, 3, "both persisted reads and the live session survive");
+  assert.ok(nextStats.sessions.some((s) => s.id === "cold1"), "a seeded session is read through sessionData.open");
+  assert.ok(nextStats.sessions.some((s) => s.id === "cold2"), "an unseeded session is served by getProjectionsFromCache");
+  assert.deepEqual(next.fastReads, ["broken1", "cold2"], "getProjectionsFromCache is the zero-I/O pass");
+}
 
 // --- settings surface ----------------------------------------------------------
 const settings = JSON.parse((await env.serve("/pulse/settings")).body);
@@ -1363,80 +1409,135 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
 // (the package whose service the host injects as `sessionProjectionCache`),
 // so a host release that reshapes the seam fails HERE on `npm install &&
 // npm test` at the moment the devDependency is bumped — not in the wild as
-// a silently empty dashboard. The hand-written stub above stays as the
-// behavioral fixture; this block is the shape contract against reality.
+// a silently empty dashboard. The dev tree pins exactly one seam generation,
+// so the contract is branch-shaped: whichever generation is installed must
+// still expose the face this build's read ladder calls. The hand-written
+// stubs above stay as the behavioral fixtures of both generations; this
+// block is the shape contract against reality. (The 0.3 family stopped
+// peer-bundling the projection registry, so the dev tree pins
+// @deepseek-ai/dsh-session-projection explicitly alongside the cache.)
 {
   const real = SessionProjectionCache.prototype;
-  assert.equal(typeof real.coldSnapshot, "function", "the real cache class still exposes coldSnapshot");
-  assert.ok(real.coldSnapshot.length >= 3,
-    `real coldSnapshot arity changed to ${real.coldSnapshot.length} — the 0.2.1 floor's single-shape fold path must be updated together with the stub`);
-  assert.equal(typeof real.cachedSnapshot, "function", "the real cache class still exposes cachedSnapshot");
-  assert.equal(real.cachedSnapshot.length, 2,
-    `real cachedSnapshot arity changed to ${real.cachedSnapshot.length} — the zero-I/O fast path call shape must be updated together with the stub`);
+  if (typeof real.coldSnapshot === "function") {
+    // 0.2 generation: the cache still carries the value facades.
+    assert.ok(real.coldSnapshot.length >= 3,
+      `real coldSnapshot arity changed to ${real.coldSnapshot.length} — the 0.2.x fold path must be updated together with the stub`);
+    assert.equal(typeof real.cachedSnapshot, "function", "the real 0.2 cache class still exposes cachedSnapshot");
+    assert.equal(real.cachedSnapshot.length, 2,
+      `real cachedSnapshot arity changed to ${real.cachedSnapshot.length} — the zero-I/O fast path call shape must be updated together with the stub`);
+  } else {
+    // 0.3+ generation: identity-checked checkpoint rows only, and the read
+    // faces the ladder actually calls live on the registry.
+    assert.equal(typeof real.checkpointRowsFor, "function",
+      "the real 0.3 cache class must expose checkpointRowsFor (the sessionData-backed row read)");
+    assert.equal(typeof real.checkpointRowsForHeader, "function",
+      "the real 0.3 cache class must expose checkpointRowsForHeader (the zero-I/O row read)");
+    assert.ok(real.checkpointRowsForHeader.length >= 2,
+      `real checkpointRowsForHeader arity changed to ${real.checkpointRowsForHeader.length} — the header row read must keep accepting an options argument`);
+    const { SessionProjectionRegistry } = await import("@deepseek-ai/dsh-session-projection");
+    const reg = SessionProjectionRegistry.prototype;
+    assert.equal(typeof reg.getProjections, "function",
+      "the real 0.3 registry must expose getProjections (the cold fold read face)");
+    assert.equal(typeof reg.getProjectionsFromCache, "function",
+      "the real 0.3 registry must expose getProjectionsFromCache (the zero-I/O read face)");
+    assert.ok(reg.getProjectionsFromCache.length >= 2,
+      `real getProjectionsFromCache arity changed to ${reg.getProjectionsFromCache.length} — the cache read face must keep accepting a key selection`);
+    assert.ok(reg.getProjections.length >= 2,
+      `real getProjections arity changed to ${reg.getProjections.length} — the cold read face must keep accepting a key selection`);
+  }
 }
 
-// --- guardrail D: the fork cut under the REAL registry ------------------------
-// The registry (the cache package's pinned peer) hands `init` the session's
-// `inheritedEventCount` and then drives `apply` over the copied parent events
-// too. The stub matrix above never runs that path, which is how a fold that
-// counted every fork's inherited prefix passed every test while reading 3.5×
-// the provider's bill. This block runs the real restore / viewCheckpoint /
-// restoreFloor over a forked log in the stored shape (the marker's own seq is
-// the cut).
+// --- guardrail D: the fork cut under the REAL fold driver ---------------------
+// The host's fold driver hands `init` the session's `inheritedEventCount` and
+// then drives `apply` over the copied parent events too. The stub matrix above
+// never runs that path, which is how a fold that counted every fork's
+// inherited prefix passed every test while reading 3.5× the provider's bill.
+// This block runs the real driver over a forked log (the marker's own seq is
+// the cut), branch-shaped like guardrail C: 0.2 hosts drive registry.restore /
+// viewCheckpoint / restoreFloor over the stored shape; 0.3+ hosts fold through
+// the real SessionDataService (array-backed data) and read through the real
+// registry's getProjections face. The 0.3 session format validates seeds
+// strictly, so the shared log carries identified messages, model-kind sources,
+// and settlement fields.
 {
   const { SessionProjectionRegistry } = await import("@deepseek-ai/dsh-session-projection");
-  const regCtx = {
-    // 0.2.1-rc registers through a generator effect; newer hosts through a
-    // plain function plus fiber.assertActive().
-    effect: (fn) => {
-      const disposer = fn.constructor?.name === "GeneratorFunction"
-        ? (() => { const it = fn(); it.next(); return it.next().value; })()
-        : fn();
-      return () => { if (typeof disposer === "function") disposer(); };
-    },
-    fiber: { assertActive() {} },
-  };
-  const reg = Object.create(SessionProjectionRegistry.prototype);
-  Object.assign(reg, { registrations: new Map(), summaryKeySet: undefined, listeners: new Set(), eventListeners: new Set(), deprecatedStateOfKeys: new Set(), ctx: regCtx });
-  const release = typeof reg.acquire === "function" ? await reg.acquire(pulseProjectionDefinition(), (d) => d) : reg.register(pulseProjectionDefinition());
-
   const seqd = (seq, event) => ({ seq, ...event });
   const usage = (input) => ({ inputTokens: input, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
   const flash = { provider: "deepseek-official", model: "deepseek-v4-flash" };
   const pro = { provider: "deepseek-official", model: "deepseek-v4-pro" };
   const header = { version: 4, id: "fork1", createdAt: noon(-1), cwd: "D:\\DSH\\demo", parentSession: "p0", isSeeded: true, origin: "subagent" };
+  const message = (id, source) => ({ id, role: "assistant", content: [], source: { kind: "model", ...source } });
+  const assistantMessage = (seq, id, source, input, time) => seqd(seq, { type: "assistant/message", time, data: { usage: usage(input), message: message(id, source), turn: 1, step: 1, stream: [] } });
   const forkLog = [
     seqd(0, { type: "session/title", time: noon(-1), data: { title: "父会话" } }),
-    seqd(1, { type: "assistant/message", time: noon(-1), data: { usage: usage(1000), message: { source: flash } } }),
+    assistantMessage(1, "m1", flash, 1000, noon(-1)),
     seqd(2, { type: "step/end", time: noon(-1), data: { turn: 1, step: 1 } }),
     seqd(3, { type: "session/end-seed", time: noon(-1), data: { inherited: true } }),
-    seqd(4, { type: "assistant/message", time: noon(-1), data: { usage: usage(7), message: { source: pro } } }),
+    assistantMessage(4, "m2", pro, 7, noon(-1)),
   ];
   const own = { input: 7, output: 0, cacheRead: 0, cacheWrite: 0 };
-
-  // cold fold from an empty checkpoint: the parent's copy stays out
-  const cold = reg.restore({}, forkLog, 0, header, 3);
-  assert.deepEqual(cold.snapshot.values.pulseUsage.byDay, { [daysAgo(1)]: own }, "the real registry's cold fold counts the fork's own usage only");
-  assert.equal(cold.snapshot.values.pulseUsage.title, "父会话", "the fork keeps the inherited title");
-  assert.deepEqual(cold.snapshot.values.pulseUsage.turnsByDay, {}, "the parent's closed turn is not the fork's");
-  // the write-back row carries the cut and validates as stored state
-  const rows = cold.checkpoint;
-  assert.equal(rows.pulseUsage.ver, PULSE_STATE_VERSION);
-  assert.equal(rows.pulseUsage.val.inheritedEventCount, 3, "the cut lives in the persisted state");
-  assert.deepEqual(reg.viewCheckpoint(rows, ["pulseUsage"]).pulseUsage.byDay, { [daysAgo(1)]: own }, "the zero-I/O rung serves the stored row");
-  assert.equal(reg.restoreFloor(rows), forkLog.at(-1).seq, "a current row lets later reads replay the tail only");
-  // a row folded before the fix is never served and forces a full replay
-  const preFixState = { ...rows.pulseUsage.val };
-  delete preFixState.inheritedEventCount;
-  const stale = { pulseUsage: { ver: PULSE_STATE_VERSION - 1, seq: forkLog.at(-1).seq, val: preFixState } };
-  assert.deepEqual(reg.viewCheckpoint(stale, ["pulseUsage"]), {}, "a pre-fix row is not served");
-  assert.equal(reg.restoreFloor(stale), 0, "a pre-fix row sends the next read back to seq 0");
-  assert.deepEqual(reg.restore(stale, forkLog, 0, header, 3).snapshot.values.pulseUsage.byDay, { [daysAgo(1)]: own }, "and the replay folds the same");
-  // a row that claims the current version without the cut is not a state
-  assert.deepEqual(reg.viewCheckpoint({ pulseUsage: { ...stale.pulseUsage, ver: PULSE_STATE_VERSION } }, ["pulseUsage"]), {},
-    "stateSchema rejects a state without the cut");
-
-  typeof release === "function" ? release() : await release.dispose();
+  if (typeof SessionProjectionRegistry.prototype.restore === "function") {
+    // 0.2 generation: the registry owns the stored-shape fold helpers.
+    const regCtx = {
+      // 0.2.1-rc registers through a generator effect; newer hosts through a
+      // plain function plus fiber.assertActive().
+      effect: (fn) => {
+        const disposer = fn.constructor?.name === "GeneratorFunction"
+          ? (() => { const it = fn(); it.next(); return it.next().value; })()
+          : fn();
+        return () => { if (typeof disposer === "function") disposer(); };
+      },
+      fiber: { assertActive() {} },
+    };
+    const reg = Object.create(SessionProjectionRegistry.prototype);
+    Object.assign(reg, { registrations: new Map(), summaryKeySet: undefined, listeners: new Set(), eventListeners: new Set(), deprecatedStateOfKeys: new Set(), ctx: regCtx });
+    const release = typeof reg.acquire === "function" ? await reg.acquire(pulseProjectionDefinition(), (d) => d) : reg.register(pulseProjectionDefinition());
+    // cold fold from an empty checkpoint: the parent's copy stays out
+    const cold = reg.restore({}, forkLog, 0, header, 3);
+    assert.deepEqual(cold.snapshot.values.pulseUsage.byDay, { [daysAgo(1)]: own }, "the real registry's cold fold counts the fork's own usage only");
+    assert.equal(cold.snapshot.values.pulseUsage.title, "父会话", "the fork keeps the inherited title");
+    assert.deepEqual(cold.snapshot.values.pulseUsage.turnsByDay, {}, "the parent's closed turn is not the fork's");
+    // the write-back row carries the cut and validates as stored state
+    const rows = cold.checkpoint;
+    assert.equal(rows.pulseUsage.ver, PULSE_STATE_VERSION);
+    assert.equal(rows.pulseUsage.val.inheritedEventCount, 3, "the cut lives in the persisted state");
+    assert.equal(rows.pulseUsage.val.lastAt, forkLog.at(-1).time, "the newest event time rides the persisted state");
+    assert.deepEqual(reg.viewCheckpoint(rows, ["pulseUsage"]).pulseUsage.byDay, { [daysAgo(1)]: own }, "the zero-I/O rung serves the stored row");
+    assert.equal(reg.restoreFloor(rows), forkLog.at(-1).seq, "a current row lets later reads replay the tail only");
+    // a row folded before the fix is never served and forces a full replay
+    const preFixState = { ...rows.pulseUsage.val };
+    delete preFixState.inheritedEventCount;
+    const stale = { pulseUsage: { ver: PULSE_STATE_VERSION - 1, seq: forkLog.at(-1).seq, val: preFixState } };
+    assert.deepEqual(reg.viewCheckpoint(stale, ["pulseUsage"]), {}, "a pre-fix row is not served");
+    assert.equal(reg.restoreFloor(stale), 0, "a pre-fix row sends the next read back to seq 0");
+    assert.deepEqual(reg.restore(stale, forkLog, 0, header, 3).snapshot.values.pulseUsage.byDay, { [daysAgo(1)]: own }, "and the replay folds the same");
+    // a row that claims the current version without the cut is not a state
+    assert.deepEqual(reg.viewCheckpoint({ pulseUsage: { ...stale.pulseUsage, ver: PULSE_STATE_VERSION } }, ["pulseUsage"]), {},
+      "stateSchema rejects a state without the cut");
+    typeof release === "function" ? release() : await release.dispose();
+  } else {
+    // 0.3+ generation: the fold driver is sessionData. Run the REAL service on
+    // a real cordis fiber, read through the REAL registry's getProjections
+    // face, and pin the zero-I/O contract: no cache wired in means no row, so
+    // the plugin must fall through to the cold read.
+    const { Context } = await import("@deepseek-ai/cordis");
+    const { SessionDataService, ReadonlyArraySessionData } = await import("@deepseek-ai/dsh-session-data");
+    const { checkSessionLog } = await import("@deepseek-ai/dsh-session");
+    const ctx = new Context();
+    await ctx.plugin(SessionDataService);
+    const reg = Object.create(SessionProjectionRegistry.prototype);
+    Object.assign(reg, { viewCells: new Map(), summaryKeySet: undefined, deprecatedStateOfKeys: new Set(), ctx });
+    const release = await reg.acquire(pulseProjectionDefinition(), () => {});
+    const log = checkSessionLog(header.id, header, forkLog, 3, "snapshot");
+    const data = new ReadonlyArraySessionData(log, ctx.sessionData);
+    const cold = reg.getProjections(data, ["pulseUsage"]);
+    assert.deepEqual(cold.values.pulseUsage.byDay, { [daysAgo(1)]: own }, "the real fold driver counts the fork's own usage only");
+    assert.equal(cold.values.pulseUsage.title, "父会话", "the fork keeps the inherited title");
+    assert.deepEqual(cold.values.pulseUsage.turnsByDay, {}, "the parent's closed turn is not the fork's");
+    assert.equal(reg.getProjectionsFromCache(header, ["pulseUsage"]), undefined,
+      "a service without the cache serves no checkpoint row, so the ladder falls to the cold read");
+    await release.dispose();
+  }
 }
 
 // --- volatile Config fields: display AND pricing edits never force a restart --
@@ -1724,6 +1825,284 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
   assert.deepEqual(JSON.parse(reset.body), { ok: true, refold: true }, "reset restores the seed's aux price-as → refold");
   assert.equal(env.registerCount(), 3, "the reset re-registered the projection too");
   assert.ok(Math.abs(displayAmount(6.8) - 1) < 1e-9, "reset re-derives the display rate like refreshCard — the pulled rate did not linger");
+}
+
+// --- error responses never echo error.message (R1-4) --------------------------
+// The underlying messages of fs/seam errors carry absolute paths. Every
+// client-facing body must stay on the fixed posture (cause code / error name
+// only, like balance-service.js) while the full message still hits the log.
+{
+  const SENTINEL = "X:/sentinel/path/secret.log";
+  const sentinelError = () => new Error(`ENOENT: no such file or directory, open '${SENTINEL}'`);
+
+  // /pulse/session 404: a failing session read answers the fixed prefix only
+  {
+    const env = makeCtx({ withSettings: true });
+    apply(env.ctx, config);
+    env.ctx.sessionQuery.readSession = async () => { throw sentinelError(); };
+    const miss = await env.serve("/pulse/session?id=nope");
+    assert.equal(miss.status, 404);
+    assert.ok(miss.body.includes("session unavailable"), "the 404 prefix stays stable");
+    assert.ok(!miss.body.includes(SENTINEL), "the 404 body never echoes the underlying message");
+  }
+
+  // /pulse main route 500: a failing fold answers the fixed code-only text
+  {
+    const armed = { on: false };
+    const hostileRate = { get: () => { if (armed.on) throw sentinelError(); return 6.8; } };
+    const env = makeCtx({ withSettings: true });
+    apply(env.ctx, { ...config, usdToCny: hostileRate });
+    armed.on = true;
+    const boom = await env.serve("/pulse/stats?days=5");
+    assert.equal(boom.status, 500);
+    assert.ok(!boom.body.includes(SENTINEL), "the 500 body never echoes the underlying message");
+  }
+
+  // settings POST persist failure: the "could not persist settings" prefix
+  // stays stable, the underlying message stays out of the body
+  {
+    const env = makeCtx({ withSettings: "forms" });
+    apply(env.ctx, config);
+    env.breakFormsUpdate(sentinelError());
+    const fail = await env.serve("/pulse/settings", { method: "POST", body: { usdToCny: 7.2, revision: 4 } });
+    assert.equal(fail.status, 400);
+    assert.ok(fail.body.includes("could not persist settings"), "the persist-failure prefix stays stable");
+    assert.ok(!fail.body.includes(SENTINEL), "the persist-failure body never echoes the underlying message");
+  }
+
+  // settings POST outer catch (readBody rejects): same no-echo posture
+  {
+    const env = makeCtx({ withSettings: true });
+    apply(env.ctx, config);
+    const fail = await new Promise((resolve) => {
+      let status = 0;
+      let raw = "";
+      const res = { writeHead: (code) => { status = code; }, end: (chunk) => { raw = chunk === undefined ? "" : String(chunk); resolve({ status, body: raw }); } };
+      const req = {
+        url: "/pulse/settings", method: "POST", socket: { once: () => {} },
+        on: (event, callback) => { if (event === "error") callback(sentinelError()); },
+      };
+      env.routes[0].handler(req, res);
+    });
+    assert.equal(fail.status, 400);
+    assert.ok(!fail.body.includes(SENTINEL), "the outer catch never echoes the underlying message");
+  }
+}
+
+// --- incremental progress: opt-in NDJSON leaves legacy JSON untouched ----------
+{
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  const url = `/pulse/stats?from=${daysAgo(4)}&to=${today()}`;
+  const streamed = await new Promise((resolve, reject) => {
+    let status = 0;
+    let headers = {};
+    let raw = "";
+    const res = {
+      writableEnded: false,
+      writeHead: (code, h) => { status = code; headers = h ?? {}; },
+      write: (chunk) => { raw += String(chunk); return true; },
+      end: (chunk) => {
+        if (chunk !== undefined) raw += String(chunk);
+        res.writableEnded = true;
+        resolve({ status, headers, raw });
+      },
+    };
+    env.routes[0].handler({ url, method: "GET", headers: { accept: "application/x-ndjson" }, socket: { once: () => {} } }, res).catch(reject);
+  });
+  assert.equal(streamed.status, 200, "streaming stats returns 200");
+  assert.ok(String(streamed.headers["content-type"]).includes("application/x-ndjson"), "streaming stats negotiates NDJSON");
+  const frames = streamed.raw.trim().split("\n").map((line) => JSON.parse(line));
+  const progress = frames.filter((f) => f.type === "progress");
+  assert.ok(progress.length >= 2, "the stream carries real progress frames before the result");
+  assert.deepEqual(progress[0], { type: "progress", phase: "sessions", done: 0, total: 4 },
+    "the first frame names the real corpus total and zero completed sessions");
+  let lastDone = -1;
+  for (const frame of progress.filter((f) => f.phase === "sessions")) {
+    assert.ok(frame.done >= lastDone && frame.done <= frame.total, "session progress never goes backwards or past total");
+    lastDone = frame.done;
+  }
+  assert.ok(lastDone > 0, "progress advances with real processed sessions");
+  assert.equal(progress.at(-1).phase, "finalizing", "finishing session reads switches to the honest finalizing phase");
+  assert.equal(progress.at(-1).done, undefined, "finalizing does not carry a fake 100%");
+  assert.equal(frames.at(-1).type, "result", "the last NDJSON frame is the cumulative result");
+  assert.equal(frames.at(-1).payload.schema, 4, "the result frame carries the same schema-4 payload");
+
+  // No Accept: NDJSON is opt-in, so existing callers still receive one JSON body.
+  const legacy = await env.serve(url);
+  assert.equal(legacy.status, 200);
+  const legacyBody = JSON.parse(legacy.body);
+  assert.equal(legacyBody.schema, 4, "legacy JSON callers keep receiving the bare payload");
+  assert.equal(legacyBody.sessions.length, frames.at(-1).payload.sessions.length, "streaming and JSON land the same data");
+}
+
+// --- stats progress reaches the wire while the fold is still gated; a late
+//     streaming subscriber joining the shared flight gets the current state ----
+{
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  const url = `/pulse/stats?from=${daysAgo(5)}&to=${daysAgo(1)}`;
+  env.ctx.sessionQuery.listSessions = async () => [
+    { header: { id: "gate-a", createdAt: noon(-3), cwd: "/x", isSeeded: true }, live: false, persisted: true },
+    { header: { id: "gate-b", createdAt: noon(-3), cwd: "/x", isSeeded: true }, live: false, persisted: true },
+  ];
+  let openRead;
+  const gate = new Promise((resolve) => { openRead = resolve; });
+  env.ctx.sessionQuery.readSession = async (id) => {
+    await gate;
+    return { session: { id, createdAt: noon(-3), cwd: "/x" }, inheritedEventCount: 0, events: [] };
+  };
+  const begin = () => {
+    const state = { status: 0, headers: {}, raw: "", ended: false };
+    const promise = new Promise((resolve, reject) => {
+      const res = {
+        writableEnded: false,
+        writeHead: (code, headers) => { state.status = code; state.headers = headers ?? {}; },
+        write: (chunk) => { state.raw += String(chunk); return true; },
+        end: (chunk) => {
+          if (chunk !== undefined) state.raw += String(chunk);
+          res.writableEnded = true;
+          state.ended = true;
+          resolve();
+        },
+      };
+      env.routes[0].handler({ url, method: "GET", headers: { accept: "application/x-ndjson" }, socket: { once: () => {} } }, res).catch(reject);
+    });
+    return { state, promise };
+  };
+  const first = begin();
+  for (let i = 0; i < 200 && !first.state.raw.includes('"phase":"sessions"'); i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.ok(first.state.raw.includes('"phase":"sessions"'), "the 0/N frame arrives before the first session read is released");
+  assert.equal(first.state.raw.includes('"type":"result"'), false, "no result is sent while the first session is still gated");
+  const second = begin();
+  for (let i = 0; i < 200 && !second.state.raw.includes('"phase":"sessions"'); i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.ok(second.state.raw.includes('"phase":"sessions"'), "a late subscriber joining the same inflight fold gets the current progress immediately");
+  openRead();
+  await Promise.all([first.promise, second.promise]);
+  const firstFrames = first.state.raw.trim().split("\n").map((line) => JSON.parse(line));
+  const secondFrames = second.state.raw.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(firstFrames[0].type, "progress");
+  assert.equal(firstFrames[0].phase, "sessions");
+  assert.equal(firstFrames[0].total, 2, "the gated corpus total is real (2)");
+  assert.equal(secondFrames.some((f) => f.type === "progress" && f.phase === "sessions"), true,
+    "the second subscriber receives shared progress frames, not its own fake animation");
+  assert.equal(secondFrames.at(-1).type, "result");
+  assert.equal(secondFrames.at(-1).payload.schema, 4);
+}
+
+// --- /pulse/session streams phase frames before the opaque host read returns --
+{
+  const { sessionCache } = await import("../src/host/routes/session.js");
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  for (const id of ["stream1", "live1"]) sessionCache.delete(id);
+  let releaseRead;
+  const gate = new Promise((resolve) => { releaseRead = resolve; });
+  let enteredRead;
+  const readStarted = new Promise((resolve) => { enteredRead = resolve; });
+  env.ctx.sessionQuery.readSession = async (id) => {
+    enteredRead();
+    await gate;
+    return {
+      session: { id, createdAt: noon(-1), cwd: "D:\\DSH\\demo" },
+      inheritedEventCount: 0,
+      events: [
+        { seq: 1, type: "turn/start", time: noon(-1) },
+        {
+          seq: 2, type: "assistant/message", time: noon(-1) + 1000,
+          data: { usage: { inputTokens: 12, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 }, message: { source: { provider: "deepseek-official", model: "deepseek-v4-flash" } } },
+        },
+        { seq: 3, type: "turn/end", time: noon(-1) + 2000 },
+      ],
+    };
+  };
+  let liveRaw = "";
+  let liveStatus = 0;
+  let liveHeaders = {};
+  const finished = new Promise((resolve, reject) => {
+    const res = {
+      writableEnded: false,
+      writeHead: (code, h) => { liveStatus = code; liveHeaders = h ?? {}; },
+      write: (chunk) => { liveRaw += String(chunk); return true; },
+      end: (chunk) => {
+        if (chunk !== undefined) liveRaw += String(chunk);
+        res.writableEnded = true;
+        resolve();
+      },
+    };
+    env.routes[0].handler({
+      url: "/pulse/session?id=stream1", method: "GET",
+      headers: { accept: "application/x-ndjson" }, socket: { once: () => {} },
+    }, res).catch(reject);
+  });
+  await readStarted;
+  assert.ok(liveRaw.includes('"phase":"read"'), "the read phase is visible before the host read completes");
+  assert.equal(liveRaw.includes('"type":"result"'), false, "no result is sent while the log read is still pending");
+  releaseRead();
+  await finished;
+  assert.equal(liveStatus, 200);
+  assert.ok(String(liveHeaders["content-type"]).includes("application/x-ndjson"));
+  const frames = liveRaw.trim().split("\n").map((line) => JSON.parse(line));
+  const phases = frames.filter((f) => f.type === "progress").map((f) => f.phase);
+  assert.deepEqual(phases.slice(0, 2), ["read", "build"], "session streaming reports its real read → build phases");
+  const scan = frames.find((f) => f.type === "progress" && f.phase === "events");
+  assert.deepEqual({ done: scan?.done, total: scan?.total }, { done: 0, total: 3 }, "the scan phase names the real raw event total");
+  const steps = frames.find((f) => f.type === "progress" && f.phase === "steps");
+  assert.deepEqual({ done: steps?.done, total: steps?.total }, { done: 0, total: 3 }, "the detail phase names the real sorted own-event total");
+  assert.equal(frames.at(-1).type, "result");
+  assert.equal(frames.at(-1).payload.id, "stream1");
+  assert.equal(frames.at(-1).payload.events.length, 1, "the result frame carries the timeline payload");
+  // Cached session reads keep the fast legacy JSON response; the new client
+  // parser falls back to .json() when no NDJSON content type is present.
+  const cached = await env.serve("/pulse/session?id=stream1", { headers: { accept: "application/x-ndjson" } });
+  assert.equal(cached.status, 200);
+  assert.equal(JSON.parse(cached.body).id, "stream1", "a cached session still answers a legacy JSON body");
+}
+
+// --- warm-up refolds are cancellable (R1-5) -----------------------------------
+{
+  const env = makeCtx({ withSettings: true });
+  const effects = [];
+  const baseEffect = env.ctx.effect;
+  env.ctx.effect = (fn, label) => { const d = baseEffect(fn, label); effects.push({ label, d }); return d; };
+  apply(env.ctx, config);
+  // a two-session persisted corpus whose every body read parks on a gate
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let bodyReads = 0;
+  env.ctx.sessionQuery.listSessions = async () => [
+    { header: { id: "w1", createdAt: noon(-9), isSeeded: false }, live: false, persisted: true },
+    { header: { id: "w2", createdAt: noon(-8), isSeeded: false }, live: false, persisted: true },
+  ];
+  env.ctx.sessionQuery.readSession = async (id) => {
+    bodyReads += 1;
+    await gate;
+    return { session: { id, createdAt: noon(-9) }, inheritedEventCount: 0, events: [] };
+  };
+  // a peak-hours save re-registers and starts the background sweep
+  const peakChange = JSON.parse((await env.serve("/pulse/settings", {
+    method: "POST",
+    body: { costEnabled: true, pricing: [{ model: "third-party", input: 1, output: 2, peakHours: [10, 11] }] },
+  })).body);
+  assert.equal(peakChange.refold, true, "the save re-registers and starts the sweep");
+  for (let i = 0; i < 200 && bodyReads === 0; i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(bodyReads, 1, "the sweep is parked inside the first session's body read");
+  const warmUp = effects.find((entry) => entry.label === "dsh-pulse: stop warm-up refolds");
+  assert.notEqual(warmUp, undefined, "the sweep is registered as a fiber effect");
+  warmUp.d();
+  release();
+  for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(bodyReads, 1, "the disposed sweep stopped before the next session");
+
+  // a re-register AFTER disposal no longer starts a warm-up sweep either
+  const listsAtDispose = env.listCalls();
+  const anotherPeakChange = JSON.parse((await env.serve("/pulse/settings", {
+    method: "POST",
+    body: { costEnabled: true, pricing: [{ model: "third-party", input: 1, output: 2, peakHours: [10, 12] }] },
+  })).body);
+  assert.equal(anotherPeakChange.refold, true, "the re-register still happens");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.listCalls(), listsAtDispose, "a disposed warm-up never lists the corpus again");
 }
 
 console.log("host-test: route, windowing, dedupe, settings surface and update check all passed");

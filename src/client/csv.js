@@ -1,5 +1,5 @@
 		import { activeCurrency, displayAmount } from "../view.js";
-		import { fill } from "./stores.js";
+		import { fill } from "./i18n.js";
 		//#region csv export
 		/** One CSV cell: bare numbers stay unquoted, anything with a comma/
 		 *  quote/break gets the RFC-4180 quoting. */

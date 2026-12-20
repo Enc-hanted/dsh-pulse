@@ -45,13 +45,53 @@ const sheets = new Map();
 for (const m of cssSource.matchAll(SHEET_RE)) sheets.set(m[1], m[2]);
 assert.ok(sheets.size >= 5, `the css sheets must be found by export name, got: ${[...sheets.keys()].join(", ")}`);
 const cssText = [...sheets.values()].join("");
-const corpusFiles = fs.readdirSync(clientDir).filter((f) => f.endsWith(".js"));
+// The charts live in the client/charts/ directory and the usage page's
+// components in client/usage/ since those splits; the corpus is the flat
+// modules plus those directories' files (relative paths as labels — the
+// same modules as before the splits, one directory deeper).
+const subDirFiles = (dir, label) => fs.readdirSync(new URL(dir, clientDir)).filter((f) => f.endsWith(".js")).map((f) => `${label}/${f}`);
+const corpusFiles = fs.readdirSync(clientDir).filter((f) => f.endsWith(".js"))
+  .concat(subDirFiles("charts/", "charts"))
+  .concat(subDirFiles("usage/", "usage"));
 const corpus = new Map(corpusFiles.map((f) => [f, f === "css.js" ? cssSource.replace(SHEET_RE, "") : moduleText(f)]));
 const jsText = [...corpus.values()].join("\n");
 const bundle = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 
 const cssClasses = new Set([...cssText.matchAll(/\.(dp_[A-Za-z0-9_-]+)/g)].map((m) => m[1]));
 const jsTokens = new Set([...jsText.matchAll(/\b(dp_[A-Za-z0-9_-]+)/g)].map((m) => m[1]));
+
+// view.js is a pure barrel: its public names come from the `export { … } from`
+// re-export lines (including `as` aliases). Both guards below read that
+// surface instead of matching top-level declarations in the facade itself.
+const barrelNames = (source) => {
+  const names = [];
+  for (const m of source.matchAll(/export\s*\{([^}]*)\}\s*from/g)) {
+    for (const part of m[1].split(",")) {
+      const seg = part.trim();
+      if (seg === "") continue;
+      const aliased = seg.split(/\s+as\s+/);
+      names.push((aliased.length > 1 ? aliased[1] : aliased[0]).trim());
+    }
+  }
+  return names;
+};
+const viewSource = fs.readFileSync(new URL("../src/view.js", import.meta.url), "utf8");
+const viewNames = barrelNames(viewSource);
+// The barrel's sibling modules in src/view/: their UNexported top-level
+// declarations are invisible through any import, yet the old flat closure
+// made them visible to every client module — a reference to one builds fine
+// and ReferenceErrors on first render. Flag them: the fix is exporting the
+// name from its view/* home (and importing it), or dropping the reference.
+const viewDir = new URL("../src/view/", import.meta.url);
+const viewInternals = new Set();
+for (const f of fs.readdirSync(viewDir).filter((name) => name.endsWith(".js"))) {
+  const text = fs.readFileSync(new URL(f, viewDir), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, " "))
+    .replace(/\/\/[^\n]*/g, "");
+  for (const m of text.matchAll(/^(?:export\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm)) {
+    if (!/^\s*export\s/.test(m[0])) viewInternals.add(m[1]);
+  }
+}
 
 /** `dp_hcL1` → `dp_hcL` when the JS builds the name as `dp_hcL${level}`. */
 const stem = (cls) => {
@@ -100,6 +140,14 @@ test("the hero canvas root wears its stable class", () => {
     assert.ok(cssClasses.has(cls), `${cls} must appear in the stylesheet`);
     assert.ok(jsTokens.has(cls), `${cls} must be worn by a rendered node`);
   }
+});
+
+test("dark usage text uses light ink, never weight tricks or shadows", () => {
+  const at = cssSource.indexOf("const darkCss =");
+  const dark = at >= 0 ? cssSource.slice(at, cssSource.indexOf("\n", at) === -1 ? undefined : cssSource.indexOf("\n", at)) : "";
+  assert.ok(dark.includes("body[data-ds-dark-theme] .dp_uvTmCell{color:var(--dsw-alias-label-primary)}"), "dark treemap cells use the light primary ink");
+  assert.equal(dark.includes("text-shadow"), false, "dark usage text carries no text shadow");
+  assert.equal(dark.includes("font-weight"), false, "dark usage text does not change weight");
 });
 
 test("the bundle parses and its sheets are balanced", () => {
@@ -166,8 +214,7 @@ test("every module declaration survives the bundle (no orphaned modules)", () =>
     if (f === "main.js") continue; // pure re-export
     for (const m of text.matchAll(DECL)) check(f, m[1]);
   }
-  const viewSource = fs.readFileSync(new URL("../src/view.js", import.meta.url), "utf8");
-  for (const m of viewSource.matchAll(/^export (?:async )?(?:function\*?|class|const)\s+([A-Za-z_$][\w$]*)/gm)) check("view.js", m[1]);
+  for (const name of viewNames) check("view.js", name);
   assert.deepEqual(missing, [], `declarations referenced cross-module but missing from the bundle: ${missing.join(", ")}`);
 });
 
@@ -184,18 +231,7 @@ test("every cross-module reference is imported (no silent globals)", () => {
   for (const [f, text] of corpus) {
     for (const m of text.matchAll(DECL)) if (!nameMap.has(m[1])) nameMap.set(m[1], f);
   }
-  const viewSource = fs.readFileSync(new URL("../src/view.js", import.meta.url), "utf8");
-  for (const m of viewSource.matchAll(/^export (?:async )?(?:function\*?|class|const)\s+([A-Za-z_$][\w$]*)/gm)) {
-    if (!nameMap.has(m[1])) nameMap.set(m[1], "view.js");
-  }
-  // view.js internals WITHOUT export are invisible to the map above, but the
-  // old flat closure made them visible to every client module — a reference
-  // to one builds fine and ReferenceErrors on first render. Flag them: the
-  // fix is exporting from view.js (or dropping the reference).
-  const viewInternals = new Set();
-  for (const m of viewSource.matchAll(/^(?:async\s+)?(?:function\*?|const|let|var)\s+([A-Za-z_$][\w$]*)/gm)) {
-    if (!nameMap.has(m[1])) viewInternals.add(m[1]);
-  }
+  for (const name of viewNames) if (!nameMap.has(name)) nameMap.set(name, "view.js");
   const importsOf = (text) => {
     const names = new Set();
     for (const m of text.matchAll(/(?:import|export)\s*\{([^}]*)\}\s*from/g)) {
@@ -222,10 +258,19 @@ test("every cross-module reference is imported (no silent globals)", () => {
     const imports = importsOf(text);
     const check = (name, home) => {
       if (home === f || imports.has(name) || localBinding(text, name)) return;
-      if (new RegExp(`\\b${name}\\b`).test(text)) offenders.push(`${name} (${home}) used in ${f} without import`);
+      // A property access (`entry?.fill`) names a member, not the binding:
+      // only a bare reference — not preceded by `.` — is a silent global.
+      if (new RegExp(`(?<![.\\w$])${name}\\b(?!\\s*:)`).test(text)) offenders.push(`${name} (${home}) used in ${f} without import`);
     };
     for (const [name, home] of nameMap) check(name, home);
-    for (const name of viewInternals) check(name, "view.js unexported");
+    // An object-literal KEY of the same spelling is not a binding reference
+    // (`{ dayTokens: Number(loop.dayTokens) }` reads properties, it never
+    // resolves the helper), so the internals check skips `name :`.
+    const checkInternal = (name) => {
+      if (imports.has(name) || localBinding(text, name)) return;
+      if (new RegExp(`(?<![.\\w$])${name}\\b(?!\\s*:)`).test(text)) offenders.push(`${name} (view/* unexported) used in ${f} without import`);
+    };
+    for (const name of viewInternals) checkInternal(name);
   }
   assert.deepEqual(offenders, [], `cross-module references without imports: ${offenders.join("; ")}`);
 });

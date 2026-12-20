@@ -1,6 +1,6 @@
 {
   "name": "dsh-pulse-usage-query",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Optional model-visible usage_query tool over dsh-pulse aggregates: aggregate numbers only, and nothing changes until you insert its row into your profile patch yourself",
   "type": "module",
   "main": "src/index.js",
@@ -11,10 +11,10 @@
   ],
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.2 <0.3"
+    "dsh": ">=0.2.0-rc.2 <0.4"
   },
   "peerDependencies": {
-    "dsh-pulse": "0.6.1"
+    "dsh-pulse": "0.7.0"
   },
   "keywords": [
     "dsh",

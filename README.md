@@ -11,7 +11,13 @@
 
 **简体中文** · [English](./README.en.md) · [文档](./docs/) · [更新日志](./CHANGELOG.md)
 
-![仪表盘：费用估算、官方余额、订阅额度、缓存命中率](assets/shots/canvas-wide.png)
+> 配图会随 GitHub 的亮暗主题自动切换；也可以在下方「亮色主题截图」中手动展开整套亮色版。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/canvas-wide.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/canvas-wide-light.png">
+  <img alt="用量观测台：费用估算、官方余额、订阅额度、用量走势与缓存命中率" src="assets/shots/canvas-wide-light.png">
+</picture>
 
 ## 功能
 
@@ -19,14 +25,72 @@
 - **费用估算与对账**：按官方峰谷费率计价，逐模型、逐供应商定价，未定价用量单独列出而不并入总额；展开卡片可看月度预算与本地估算、官方扣费的逐日对账表。
 - **余额与订阅**：估算旁边就是 DeepSeek 平台余额，另有月付 Coding 套餐（GLM Coding Plan、Kimi For Coding、MiniMax Coding Plan、OpenCode Go），带 5 小时 / 每周窗口、重置时刻、燃速预估与分项目消耗。
 - **会话明细**：会话按项目分组并带子代理小计；子代理按自己的任务标签命名，紧跟派生它的父会话，父行带子代理合计；在会话的累计消耗曲线上放最多三个断点，即可读出每一段的 token 与费用。
+- **会话「用量」页**：每个会话的「用量」页签把时间柱、累计曲线、回合明细放在同一常驻工作台。点击回合或连续滚轮放大进入原位 Step 分布图，继续滚动到单步请求账本；断点可点选或从按钮拖放落点，含子代理可逐层下钻，切换时不滚动、不跳动页面。
+- **连续、不闪的切换**：总览与 Step 共用同一套绝对位置框架，标题、KPI、详情按组渐变，点击回合有源块过渡，滚轮与 Step 退出有连续的视窗交接。页面内复用会话、含子代理和子会话快照：对话活动不变时重开不重读；有新活动时保留旧画面并在后台更新。
 - **异常观察**：单日消耗达到前 7 日 P95 的 3 倍以上，以及一天内把同一工具调用重复几十次的会话。只给数字与标识，不给处置建议。
 - **贴合工作流**：从 `/` 菜单打开、限定于当前会话的精简浮层，共享的项目 / 模型过滤器，四套主题，CSV 导出，面板宽度可拖拽。
+- **常驻快显与快显浮窗**：侧栏页脚常驻显示所选来源的利用率、窗口名与今日 Token（也可切换为「图标 + 标签 + 余额」的经典样式）。悬停或键盘聚焦会展开快显浮窗，逐窗口查看用量、重置倒计时与今日输入 / 输出；点击常驻快显进入完整观测台。来源与样式都在设置里可改。
 
-订阅额度与对账的展开图：
+会话「用量」页：总览工作台与点击回合后的原位 Step 分布图。
 
-![订阅额度展开：GLM 与 Kimi 的 5 小时 / 每周窗口用量](assets/shots/quota-expanded.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/usage-overview.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/usage-overview-light.png">
+  <img alt="会话「用量」页：KPI、时间柱、累计曲线与回合树图" src="assets/shots/usage-overview-light.png">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/usage-step.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/usage-step-light.png">
+  <img alt="会话「用量」页：Step 分布图与回合详情" src="assets/shots/usage-step-light.png">
+</picture>
 
-![对账：逐日官方扣费、本地估算与差额](assets/shots/canvas-recon.png)
+订阅额度展开，以及费用估算、月度预算与逐日对账明细：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/quota-expanded.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/quota-expanded-light.png">
+  <img alt="用量观测台：订阅额度展开与窗口重置倒计时" src="assets/shots/quota-expanded-light.png">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/canvas-recon.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/canvas-recon-light.png">
+  <img alt="用量观测台：费用估算展开与逐日对账明细" src="assets/shots/canvas-recon-light.png">
+</picture>
+
+常驻快显（数据样式）与悬停展开的快显浮窗：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/foot-persistent.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/foot-persistent-light.png">
+  <img alt="侧栏页脚的常驻快显：来源、本周利用率与今日 Token" src="assets/shots/foot-persistent-light.png">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shots/foot-float.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/shots/foot-float-light.png">
+  <img alt="快显浮窗：各窗口用量、重置倒计时与今日输入输出" src="assets/shots/foot-float-light.png">
+</picture>
+
+<details>
+<summary><strong>亮色主题截图</strong>（点击展开整套）</summary>
+
+![亮色用量观测台：费用估算、官方余额、订阅额度、用量走势与缓存命中率](assets/shots/canvas-wide-light.png)
+
+会话「用量」页：总览与 Step 分布图。
+
+![亮色会话「用量」页：KPI、时间柱、累计曲线与回合树图](assets/shots/usage-overview-light.png)
+![亮色会话「用量」页：Step 分布图与回合详情](assets/shots/usage-step-light.png)
+
+订阅额度展开与费用估算、对账。
+
+![亮色用量观测台：订阅额度展开与窗口重置倒计时](assets/shots/quota-expanded-light.png)
+![亮色用量观测台：费用估算展开与逐日对账明细](assets/shots/canvas-recon-light.png)
+
+常驻快显与快显浮窗。
+
+![亮色侧栏页脚常驻快显：来源、本周利用率与今日 Token](assets/shots/foot-persistent-light.png)
+![亮色快显浮窗：各窗口用量、重置倒计时与今日输入输出](assets/shots/foot-float-light.png)
+
+</details>
 
 ## 安装
 
@@ -34,7 +98,7 @@
 dsh plugin --profile web add -w dsh-pulse
 ```
 
-重启 `dsh web`——宿主侧在插件加载时完成注册——然后打开 **设置 → 用量观测台**。入口有三处：侧栏底部按钮、设置页，以及任意对话 `/` 菜单中的 **pulse** 一行（打开限定于该会话工作区的浮层）。三者共用同一个数据源 `GET /pulse/stats`；面板左缘可拖拽调宽。
+重启 `dsh web`——宿主侧在插件加载时完成注册——然后打开 **设置 → 用量观测台**。入口包括：会话顶部的「用量」页签、侧栏底部的常驻快显按钮、设置页，以及任意对话 `/` 菜单中的 **pulse** 一行（打开限定于该会话工作区的浮层）。仪表盘和浮层共用 `GET /pulse/stats`；会话「用量」页读取该会话的 `/pulse/session`（含子代理时再读取家族统计）。侧栏常驻快显悬停或聚焦时展开快显浮窗，点击则打开完整观测台；面板左缘可拖拽调宽。
 
 ```bash
 # update / remove
@@ -54,6 +118,7 @@ dsh plugin --profile web add -w link:/abs/path/to/dsh-pulse
 ## 隐私与数据
 
 - **事实来源是 dsh 自己的会话日志。** 插件没有私有的用量历史：每个数字都在请求时折出。卸载、重装，甚至删掉投影缓存，完整历史都会重新折出。
+- **页面内存缓存不落盘**：会话、含子代理和子会话的响应快照只存在当前页面进程的内存里，用于对话无变化时快速重开；有新活动时后台刷新，不写入额外存储。
 - **三个插件自有的快照文件**，都是可选的，也都可以删：余额快照（只存金额，滚动 30 天）、额度快照（每个窗口一个百分比，滚动 30 天）与数据卡快照（导入/拉取的数据卡；删除即回落内置卡）。前两者只用于对账线和燃速预估。
 - **凭据从不落盘。** API key 只留在宿主进程内，每次请求只出现在一个出站 `Authorization` 头里。
 - **出站请求只有四类**：官方余额、订阅额度、手动检查更新（「关于」面板，插件「设置」标签页底部），以及数据包面板上的手动「拉取」（默认源是 jsDelivr 上的仓库数据卡，可用 `pricingCardSource` 改）。余额与额度只在界面可见时按 60 秒节奏轮询；检查更新与拉取只由按钮触发。没有遥测。
@@ -81,8 +146,8 @@ dsh plugin --profile web add -w link:/abs/path/to/dsh-pulse
 
 ## 兼容性
 
-- **dsh ≥ 0.2.0-rc.2（0.2.x 系列）**，Node ≥ 22.19。接缝包是 peer 依赖，插件始终运行在宿主自己的副本上。
-- **Web 前端**：完整观测台与会话浮层。
+- **dsh ≥ 0.2.0-rc.2（0.2.x 与 0.3.x 系列，含预发布）**，Node ≥ 22.19。接缝包是 peer 依赖，插件始终运行在宿主自己的副本上。
+- **Web 前端**：完整观测台、会话「用量」页签与会话浮层。
 - **终端面（可选）**：挂载于 [dsh-tui](https://github.com/ccch1mneyyy/dsh-TUI) ≥ 0.13.0（已在 0.16.1 上验证），提供 `/pulse`、`/pulse-day`、`/pulse-month`、`/pulse-year`、`/pulse-cost`、`/pulse-sessions`。迷你卡位于输入框上方；`Esc` 逐级返回上一场景。
 - **用量与前端无关**：Web、dsh-tui、headless 或 ACP 跑出的会话都会被统计。
 
@@ -101,7 +166,7 @@ dsh plugin --profile web add -w link:/abs/path/to/dsh-pulse
 
 ```bash
 npm ci
-npm test          # 12 suites: host, aggregate, reconcile, view, card, quota adapters, package shape, client smoke, TUI, golden, style, manifest
+npm test          # 14 suites: host, aggregate, reconcile, view, card, quota adapters, package shape, client smoke, TUI, golden, style, manifest, layering, client stores
 npm run typecheck
 npm run build     # rebuild lib/client.js from src/
 ```

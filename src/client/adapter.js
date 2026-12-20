@@ -4,6 +4,16 @@
  * detection and fallbacks have exactly one home (and the declaration order
  * of the old flat bundle can no longer produce a TDZ: imports hoist).
  *
+ * This file is a DELIBERATE exception to the official practices.md ban on
+ * loading Harness Client packages as modules (dsh-doc references/practices.md,
+ * line 36): the import rides the manifest's `dsh.client.external` table and
+ * stays inside the compatibility window declared by `engines.dsh` in
+ * package.json — outside that window this adapter is re-reviewed, not assumed
+ * to hold. The official-path props contract of all seven wrapped controls is
+ * pinned by the inline contract snapshots in the adapter phase of
+ * test/client-smoke-test.mjs: a host upgrade that reshapes any wrapper's
+ * interface fails `npm test` before it can reach a browser.
+ *
  * The legacy-icon proxy aliases pre-0.1.7 size-suffixed icon names onto the
  * stroke-weight variants; an icon the running host provides under neither
  * name degrades to a no-op component instead of killing the mounting slot.
@@ -23,6 +33,15 @@ import { forwardRef, useRef, jsx, jsxs } from "./react.js";
 			IconWarningOutline16: "IconWarningOutlineMedium",
 		};
 		export const noopIcon = () => null;
+		/**
+		 * Component-shape check for host primitives. The host wraps many of
+		 * them — `React.memo` (DisclosureRow, TextShimmer) and
+		 * `React.forwardRef` (Button, Input) yield plain OBJECTS, so a
+		 * `typeof === "function"` probe silently drops every wrapped primitive
+		 * onto this bundle's fallback path (the 2026-12 usage-page fold regressed
+		 * exactly this way). Any non-null function/object here is renderable.
+		 */
+		export const isComponent = (x) => typeof x === "function" || (x !== null && x !== undefined && typeof x === "object");
 		export const primitives = new Proxy(primitivesModule, {
 			get(target, prop) {
 				if (prop in target) return target[prop];
@@ -80,7 +99,7 @@ export const createPortal = globalThis.__dshPulseHost?.reactDom?.createPortal ??
  *  per-option disabled). */
 export function Seg({ id, value, options, onChange, label, className, disabled }) {
 	const Official = primitives.SegmentedControl;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { id, value, options, onChange, label, className, disabled });
 	}
 	return jsx("div", {
@@ -109,7 +128,7 @@ export function Seg({ id, value, options, onChange, label, className, disabled }
  *  Btn ref (the toolbar's date → calendar Float) loses its anchor. */
 export const Btn = forwardRef(function Btn({ variant = "ghost", size = "md", icon, className, fallbackClass = "", children, ...rest }, ref) {
 	const Official = primitives.Button;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { variant, size, icon, className, ...rest, ref, children });
 	}
 	const nodes = [icon, children].filter((child) => child !== undefined && child !== null);
@@ -128,7 +147,7 @@ export const Btn = forwardRef(function Btn({ variant = "ghost", size = "md", ico
  *  onClick is given) with the pre-P1 classes on the fallback path. */
 export function PillBtn({ active = false, fallbackClass = "dp_miniBtn", fallbackActiveClass = "dp_miniBtnOn", className, children, ...rest }) {
 	const Official = primitives.Pill;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { active, className, ...rest, children });
 	}
 	return jsx("button", {
@@ -144,7 +163,7 @@ export function PillBtn({ active = false, fallbackClass = "dp_miniBtn", fallback
  *  badge span (`fallbackClass` carries the full class list). */
 export function Tag({ tone = "outline", fallbackClass = "dp_sessBadge", className, children }) {
 	const Official = primitives.Tag;
-	if (typeof Official === "function") return jsx(Official, { tone, className, children });
+	if (isComponent(Official)) return jsx(Official, { tone, className, children });
 	return jsx("span", { className: fallbackClass, children });
 }
 
@@ -153,7 +172,7 @@ export function Tag({ tone = "outline", fallbackClass = "dp_sessBadge", classNam
  *  render site's property in both paths. */
 export function Switch({ checked, onChange, label, disabled, title, className }) {
 	const Official = primitives.Switch;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { checked, onChange, label, disabled, title, className });
 	}
 	return jsx("input", {
@@ -174,7 +193,7 @@ export function Switch({ checked, onChange, label, disabled, title, className })
  *  at the call site — the official contract is a plain-string label. */
 export function Checkbox({ checked, onChange, label, disabled, title, className }) {
 	const Official = primitives.Checkbox;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { checked, onChange, label, disabled, title, className });
 	}
 	return jsxs("label", {
@@ -198,7 +217,7 @@ export function Checkbox({ checked, onChange, label, disabled, title, className 
  *  pass through untouched. */
 export function Input({ className, icon, ...rest }) {
 	const Official = primitives.Input;
-	if (typeof Official === "function") {
+	if (isComponent(Official)) {
 		return jsx(Official, { className, icon, ...rest });
 	}
 	return jsx("input", { className, ...rest });
@@ -213,7 +232,7 @@ const noPosition = () => null;
 const noMaxHeight = () => 0;
 const noDismiss = () => {};
 export function floatReady() {
-	return typeof primitives.MenuSurface === "function"
+	return isComponent(primitives.MenuSurface)
 		&& typeof primitives.useAnchoredPosition === "function"
 		&& typeof primitives.useDismissOnOutsidePointer === "function"
 		&& createPortal !== null;

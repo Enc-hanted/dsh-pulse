@@ -1,7 +1,7 @@
 import { useState, useMemo, useRef, jsx, jsxs } from "./react.js";
 import { Btn, Float, Input, Seg, floatReady } from "./adapter.js";
-import { ModelMultiPicker, SearchPicker } from "./charts.js";
-import { fill } from "./stores.js";
+import { ModelMultiPicker, SearchPicker } from "./pickers.js";
+import { fill } from "./i18n.js";
 import { daysBetween, localDay, shiftDay, ymd } from "./../view.js";
 		//#region toolbar
 		/** Range / project / model selector row driving the client-side view.
@@ -247,4 +247,3 @@ import { daysBetween, localDay, shiftDay, ymd } from "./../view.js";
 			] });
 		}
 		//#endregion
-

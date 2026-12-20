@@ -2,11 +2,11 @@
  * Data-card SCHEMA and validation — the untrusted-input boundary, host-only
  * (the browser bundle never carries the validator; imports preview through
  * POST /pulse/pricing-card/validate). Pure data-in/data-out, no I/O. The
- * card's facts home is pricing-facts.js; the UI-free diff and the default
+ * card's facts home is facts.js; the UI-free diff and the default
  * pull source live in card.js.
  */
 import { z } from "zod";
-import { isLoopbackHost } from "../http-helpers.js";
+import { isLoopbackHost } from "../shared/http.js";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const ratesSchema = z.object({
@@ -192,7 +192,7 @@ const OFFSETTED_INSTANT = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
  *  Returns the parsed card so callers never reuse the raw input. */
 export function validateCard(value) {
   const card = cardRootSchema.parse(value);
-  // Exactly ONE server-side-search window: pricing-facts' derive() reads the
+  // Exactly ONE server-side-search window: facts' derive() reads the
   // first match with `.find`, so a second (overlapping era) window would be
   // silently ignored — an ambiguity a trust anchor cannot carry. Other
   // appliesTo values stay free-form for future fee kinds.

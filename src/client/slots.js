@@ -1,16 +1,24 @@
 import { useState, useEffect, useMemo, useRef, useSyncExternalStore, jsx, jsxs } from "./react.js";
 import { recordTokens } from "../view.js";
-import { WIDTH_MAX, WIDTH_MIN, clearSeen, clearViewSnapshot, dataChangedBus, dataChangedSnapshot, fetchSettings, fill, fmtTokens, loadFootHint, loadPanels, loadStats, loadTheme, loadWidth, markExplicitClose, openOverlay, overlaySnapshot, saveFootHint, setOverlayOpen, setTheme, setWidth, statsState, subscribeDataChanged, subscribeOverlay, subscribePanels, subscribeSettings, subscribeStats, subscribeTheme, subscribeWidth, useBalance, useEscape, useQuota } from "./stores.js";
-import { focusProjectLabel } from "./charts.js";
+import { WIDTH_MAX, WIDTH_MIN, clearSeen, clearViewSnapshot, loadFootAlert, loadFootHint, loadPanels, loadTheme, loadWidth, markExplicitClose, openOverlay, overlaySnapshot, saveFootAlert, saveFootHint, setOverlayOpen, setTheme, setWidth, subscribeOverlay, subscribePanels, subscribeTheme, subscribeWidth } from "./stores/preferences.js";
+import { dataChangedBus, dataChangedSnapshot, subscribeDataChanged } from "./stores/data-changed.js";
+import { fetchSettings, subscribeSettings } from "./stores/settings.js";
+import { fill } from "./i18n.js";
+import { fmtTokens } from "./stores/format.js";
+import { loadStats, statsState, subscribeStats, useStatsProgress } from "./stores/stats.js";
+import { useBalance, useQuota } from "./stores/endpoints.js";
+import { useEscape } from "./stores/escape.js";
+import { focusProjectLabel } from "./stats-utils.js";
 import { PulseDashboard } from "./dashboard.js";
+import { PulseProgress, progressText } from "./pulse-progress.js";
 import { PricingPage } from "./settings.js";
 import { ComparePage } from "./compare.js";
 import { PanelsPage } from "./panels.js";
 import { Btn, Float, floatReady, primitives } from "./adapter.js";
 import { FootFloat, FootGlyph, FootTip, footAriaLabel, footPctClass, footValueText, useFootWindow } from "./foot.js";
 import { quotaEntryName, quotaEntryShort } from "./quota.js";
-import { PEAK_HOURS } from "../pricing-facts.js";
-import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footTodaySplitTokens, footTodayTokens, isOffPeakDay, localDay, moneyCny, pickFootSource, sessionModelRows, shiftDay, tierAtMs } from "./../view.js";
+import { PEAK_HOURS } from "../pricing/index.js";
+import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footShareOf, footTodaySplitTokens, footTodayTokens, isOffPeakDay, localDay, moneyCny, pickFootSource, quotaLeadWindow, sessionModelRows, shiftDay, tierAtMs } from "./../view.js";
 		//#region slot components
 		/** settings.section page - owner props `{close}`, locale `t` via inject
 		 *  face. Four levels of internal state (no shell navigation API): the
@@ -117,6 +125,7 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 			 *  (with the stale guard that read as a perpetual veil). Shared
 			 *  cache + in-flight GET keep N cards on one request. */
 			const { data, error: statsError } = useFootWindow(range.from, range.to);
+			const progress = useStatsProgress(`${range.from}:${range.to}`);
 			const project = useMemo(
 				() => (data === null ? null : focusProjectLabel(data, focusSession)),
 				[data, focusSession],
@@ -274,8 +283,12 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 					jsx("span", { className: "dp_cmdWs", title: project ?? undefined, children: project ?? t("projectAll") }),
 				] }),
 				data === null
-					? jsx("div", { className: "dp_cmdNote", children: statsError !== null
-						? fill(t("cmdLoadFailed"), { err: statsError }) : t("loading") })
+					? (statsError !== null
+						? jsx("div", { className: "dp_cmdNote", children: fill(t("cmdLoadFailed"), { err: statsError }) })
+						: jsxs("div", { className: "dp_cmdNote dp_cmdLoading", children: [
+							jsx(PulseProgress, { progress, t, label: progress !== null ? progressText(progress, t, t("loading")) : t("loading") }),
+							jsx("span", { children: progress !== null ? progressText(progress, t, t("loading")) : t("loading") }),
+						] }))
 					: jsxs("div", { className: "dp_cmdHero", children: [
 						jsx("span", { className: "dp_cmdHeroLabel", children: hero === null ? t("cmdNoUsage") : hero.label }),
 						hero !== null && jsx("span", { className: "dp_cmdHeroValue", children: hero.value }),
@@ -385,13 +398,18 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 				return () => { cancelled = true; unsubscribe(); };
 			}, [classic]);
 			const today = localDay(Date.now());
-			const { data: footData } = useFootWindow(shiftDay(today, -6), today, !classic);
+			const footFrom = shiftDay(today, -6);
+			const footProgress = useStatsProgress(`${footFrom}:${today}`);
+			const { data: footData, error: footError } = useFootWindow(footFrom, today, !classic);
 			const [tipOpen, setTipOpen] = useState(false);
 			/** Keyboard-opened tips take focus into the tip's action row (the
 			 *  portaled buttons sit at body END — tab-only access would walk
 			 *  the whole document first). Hover-open never steals focus. */
 			const [tipTakeFocus, setTipTakeFocus] = useState(false);
 			const [hintMuted, setHintMuted] = useState(false);
+			/** 90% 额度提醒的「知道了」记忆（按 provider + 窗口 + resetsAt 指认
+			 *  一次配额周期；窗口重置后 key 变了自然重新提示）。 */
+			const [alertSeen, setAlertSeen] = useState(() => loadFootAlert());
 			const btnRef = useRef(null);
 			/** Reachability contract for the tip's actions (US-15): pointer
 			 *  users cross the anchor gap under the close-delay bridge; the
@@ -420,6 +438,20 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 			useEffect(() => cancelTipClose, []);
 			useEscape(tipOpen, () => setTipOpen(false), { capture: true, consume: true });
 			const source = enabled ? pickFootSource(settings?.footSource ?? "", balance.data, quota.data?.providers) : null;
+			/** Lead window = the tightest one (highest usedPct), with the 10pp
+			 *  hysteresis of quotaLeadWindow; the ref remembers the shown window. */
+			const leadRef = useRef(null);
+			const leadWindow = source?.kind === "quota" && source.entry !== null && source.entry !== undefined
+				? quotaLeadWindow(source.entry, leadRef.current) : null;
+			if (leadWindow !== null) leadRef.current = leadWindow.id;
+			const alertKey = leadWindow !== null && leadWindow.usedPct >= FOOT_ALERT_PCT
+				? `${source.entry?.provider ?? source.route ?? ""}|${leadWindow.id}|${leadWindow.resetsAt ?? ""}` : null;
+			const alertShow = alertKey !== null && alertSeen?.key !== alertKey;
+			const dismissAlert = () => {
+				const next = { key: alertKey, at: Date.now() };
+				saveFootAlert(next);
+				setAlertSeen(next);
+			};
 			const sessions = Array.isArray(footData?.sessions) ? footData.sessions : [];
 			const now = Date.now();
 			const todayTok = footTodayTokens(sessions, now);
@@ -432,7 +464,7 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 				if (!classic && (loadFootHint()?.dismissed === true) !== hintDismissed) saveFootHint(hintGate.next);
 			}, [hintDismissed, classic]);
 			const peak = tierAtMs(now, PEAK_HOURS) === "peak" && !isOffPeakDay(today);
-			const value = footValueText(source);
+			const value = footValueText(source, leadWindow, t);
 			/** 身份段：官方余额报「余额」，订阅报 plan 名（无应答的来源退回
 			 *  路由名）——不开 tooltip 也知道这个环/这个数属于谁；TUI 条早已
 			 *  如此，这里补齐 web 面的同一叙事。 */
@@ -453,6 +485,7 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 				onMouseLeave: scheduleTipClose,
 				children: jsx(FootTip, {
 					source, peak, todayTok, todaySplit, hint, t, takeFocus: tipTakeFocus,
+					leadWindow, alertWindow: alertShow ? leadWindow : null, onDismissAlert: dismissAlert,
 					onPickSource: () => { setTipOpen(false); openOverlay("panels", null); },
 					onDismissHint: () => { saveFootHint({ dismissed: true }); setHintMuted(true); },
 				}),
@@ -496,7 +529,7 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 				onFocus: (e) => openTip(focusVisible(e?.target)),
 				"aria-label": footAriaLabel({ source, peak, todayTok, todaySplit, t }),
 				children: [
-					jsx(FootGlyph, { key: "g", source, peak, size: 18 }),
+					jsx(FootGlyph, { key: "g", source, peak, size: 18, leadPct: leadWindow?.usedPct }),
 					// 数据脸的空态回退入口行：无可用来源时没有数据段可说，
 					// 退回「图标 + 标签」保住按钮的自述性（glyph 槽在
 					// source=null 时本就渲染同一枚图标）。
@@ -505,12 +538,14 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 						jsx("span", { className: "dp_footNameFull", children: name }),
 						jsx("span", { className: "dp_footNameShort", children: shortName }),
 					] }),
-					wide && value !== null && jsx("span", { key: "v", className: `dp_footValue${footPctClass(source?.entry?.windows?.[0]?.usedPct)}`, children: value }),
+					wide && value !== null && jsx("span", { key: "v", className: `dp_footValue${footPctClass(leadWindow?.usedPct)}`, children: value }),
 					/** 今日段去单位：标签三级色、数字二级加重——页脚读作数字，
 					 *  单位留给浮层与读屏（footToday 仍是「今日 {v} tok」）。 */
 					wide && source !== null && jsxs("span", { key: "t", className: "dp_footToday", children: [
 						jsx("span", { children: t("footTodayLabel") }),
-						jsx("b", { className: "dp_footTodayNum", children: fmtTokens(todayTok) }),
+						footData === null && footError === null
+							? jsx("span", { className: "dp_footProgress", children: jsx(PulseProgress, { compact: true, progress: footProgress, t, label: t("loading") }) })
+							: jsx("b", { className: "dp_footTodayNum", children: footError === null ? fmtTokens(todayTok) : "—" }),
 					] }),
 					/** 纯装饰（aria-hidden，不可聚焦）：指针点它仍直达来源选择
 					 *  ——便利，不是第二个交互元素；键盘与读屏路径走 tip 里的
@@ -519,6 +554,12 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 						key: "h", className: "dp_footHintDot", "aria-hidden": true,
 						title: t("footHintTitle"),
 						onClick: (e) => { e.stopPropagation(); openOverlay("panels", null); },
+					}),
+					/** 90% 额度提醒：小圆点引起注意，点它打开 tip 里的「知道了」行。 */
+					alertShow && jsx("span", {
+						key: "a", className: "dp_footAlertDot", "aria-hidden": true,
+						title: t("footAlertTitle"),
+						onClick: (e) => { e.stopPropagation(); openTip(false); },
 					}),
 					tipOpen && (floatReady()
 						/** 宿主 Float（0.1.7+ primitives）：官方定位/关闭钩子。 */
@@ -645,4 +686,3 @@ import { buildView, cacheHitRateOf, costOf, footHintShow, footShareOf, footToday
 			});
 		}
 		//#endregion
-

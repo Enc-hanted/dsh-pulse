@@ -2,7 +2,7 @@
  * Data-card UI-free helpers: the structural diff the settings preview
  * renders and the default pull source. No validator here — validation is
  * host-only (card-schema.js) so the browser bundle stays lean. The card's
- * facts home is pricing-facts.js (applyCard).
+ * facts home is facts.js (applyCard).
  */
 
 /** Default pull source: the repo's card over jsDelivr (reachable where raw

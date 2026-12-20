@@ -7,10 +7,9 @@
  * apply flows through the merge without a release.
  */
 
-import { OFFICIAL_PRICE_SCHEDULES } from "../view.js";
-import { normalizePeakHours } from "../aggregate.js";
-import { modelKey } from "../view/keys.js";
-import { DEFAULT_USD_TO_CNY, MODEL_ALIASES, PEAK_HOURS } from "../pricing-facts.js";
+import { OFFICIAL_PRICE_SCHEDULES, normalizePeakHours } from "../pricing/facts.js";
+import { modelKey } from "../pricing/keys.js";
+import { DEFAULT_USD_TO_CNY, MODEL_ALIASES, PEAK_HOURS } from "../pricing/facts.js";
 import { DEFAULT_CARD_SOURCE } from "../pricing/card.js";
 
 /**

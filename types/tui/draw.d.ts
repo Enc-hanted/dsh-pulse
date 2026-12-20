@@ -4,7 +4,7 @@
  * ramps, sparklines and block bars. Numbers and text → strings only; the
  * day gantt is the one view-model here (drawable cells for tests to pin).
  */
-import { clockOf, fmtTokens } from "../view.js";
+import { clockOf, fmtTokens } from "./data.js";
 export { fmtTokens, clockOf };
 /** Space-tight token abbreviation for squeezed table rows: 180.6M → 181M.
  *  Exported for test/tui-test.mjs. */

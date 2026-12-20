@@ -21,9 +21,9 @@ import { credentialKey, credentialRef } from "@deepseek-ai/dsh-credentials";
 import { defineDomain } from "@deepseek-ai/dsh-storage-domain";
 import { z as zv } from "zod";
 
-import { openRollingGlobalDomain } from "./rolling-domain.js";
-import { json } from "./http-helpers.js";
-import { PROVIDER_SPECS } from "./pricing-facts.js";
+import { openRollingGlobalDomain } from "./shared/storage.js";
+import { json } from "./shared/http.js";
+import { PROVIDER_SPECS } from "./pricing/facts.js";
 import { validateProviderSpec } from "./pricing/card-schema.js";
 import { qclampPct, qstr } from "./quota-adapters/shared.js";
 import { specAdapter } from "./quota-adapters/spec-engine.js";

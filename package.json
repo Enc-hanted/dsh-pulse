@@ -1,13 +1,13 @@
 {
   "name": "dsh-pulse",
-  "version": "0.6.2",
-  "description": "Usage & cost observatory for dsh: session-folded token trends, official-rate cost estimates, balance and subscription quotas, anomaly watch — as a web panel and an optional dsh-tui terminal face",
+  "version": "0.7.0",
+  "description": "Usage & cost observatory for dsh: session-folded token trends, a per-session Usage view with in-place step analysis, official-rate cost estimates, balance and subscription quotas, anomaly watch — as a web panel and an optional dsh-tui terminal face",
   "type": "module",
   "main": "src/index.js",
   "types": "./types/index.d.ts",
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.2 <0.3"
+    "dsh": ">=0.2.0-rc.2 <0.4"
   },
   "repository": {
     "type": "git",
@@ -64,15 +64,15 @@
     "build": "node scripts/build-client.mjs",
     "build:types": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.check.json",
-    "test": "npm run build && node test/host-test.mjs && node test/aggregate-test.mjs && node test/reconcile-test.mjs && node test/view-test.mjs && node test/card-test.mjs && node test/quota-adapters-test.mjs && node packages/dsh-pulse-usage-query/test/shape-test.mjs && node test/client-smoke-test.mjs && node test/tui-test.mjs && node test/golden-test.mjs && node test/style-test.mjs && node test/manifest-test.mjs"
+    "test": "npm run build && node test/host-test.mjs && node test/aggregate-test.mjs && node test/reconcile-test.mjs && node test/view-test.mjs && node test/card-test.mjs && node test/quota-adapters-test.mjs && node packages/dsh-pulse-usage-query/test/shape-test.mjs && node test/client-smoke-test.mjs && node test/tui-test.mjs && node test/golden-test.mjs && node test/style-test.mjs && node test/manifest-test.mjs && node test/layering-test.mjs && node test/client-stores-test.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.4",
     "zod": "^4.4.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.2 <0.3",
-    "@deepseek-ai/dsh-storage-domain": ">=0.2.0-rc.2 <0.3",
+    "@deepseek-ai/dsh-credentials": ">=0.2.0-rc.2 <0.4",
+    "@deepseek-ai/dsh-storage-domain": ">=0.2.0-rc.2 <0.4",
     "@deepseek-harness-tui/dsh-tui": ">=0.13.0 <0.17"
   },
   "peerDependenciesMeta": {
@@ -99,9 +99,10 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-credentials": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-session-projection-cache": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-storage-domain": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-credentials": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-projection-cache": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.2",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   }

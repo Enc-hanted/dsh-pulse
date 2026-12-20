@@ -6,10 +6,9 @@
  */
 
 import z from "@deepseek-ai/schemastery";
-import { AUX_SHAPE } from "../view.js";
+import { AUX_SHAPE, DEFAULT_USD_TO_CNY } from "../pricing/facts.js";
 import { DEFAULT_CARD_SOURCE } from "../pricing/card.js";
 import { validateProviderSpec } from "../pricing/card-schema.js";
-import { DEFAULT_USD_TO_CNY } from "../pricing-facts.js";
 
 /** One pricing rule (top-level rates are off-peak; `peak` holds the
  *  peak-hour rates when the model bills by time of day; `peakHours` lists

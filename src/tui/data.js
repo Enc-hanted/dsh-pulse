@@ -8,12 +8,26 @@
  * scene and the plugin wiring live in ./scene.js.
  */
 
-import { foldEvents, projectOf, localDay, dayStart } from "../aggregate.js";
+import { foldEvents, projectOf, localDay, dayStart, PEAK_HOURS } from "../aggregate.js";
 import {
-	costOf, strictRulesWith, fullRulesWith,
-	shiftDay, DEFAULT_USD_TO_CNY, splitModelKey,
+	costOf, strictRulesWith, fullRulesWith, clockOf, activeCurrency,
+	fmtTokens, moneyCny, FOOT_WARN_PCT, pickFootSource,
+	quotaLeadWindow, shiftDay, DEFAULT_USD_TO_CNY, splitModelKey,
 } from "../view.js";
-import { PEAK_HOURS } from "../pricing-facts.js";
+import {
+	priceRow, priceRows, estimatedTotalsOf, rowStateOf, roundCny,
+} from "../view/window-pricing.js";
+
+// The TUI's single seam toward the compute pricing facade: scene / draw /
+// strip take these view.js names from here, never from ../view.js directly.
+export {
+	costOf, clockOf, activeCurrency, fmtTokens, moneyCny,
+	FOOT_WARN_PCT, pickFootSource, quotaLeadWindow, shiftDay, splitModelKey,
+};
+
+// Date/calendar primitives re-exported so scene/draw/strip take every
+// compute name from here — data.js stays the TUI's single compute seam.
+export { localDay, dayStart };
 
 const TOKEN_KEYS = ["input", "output", "cacheRead", "cacheWrite"];
 
@@ -205,7 +219,7 @@ export function makePricing(config) {
 
 export function dayCost(record, day, pricing) {
 	try {
-		return costOf(dayModelRows(record, day), pricing.fullFor(day), pricing.fx, pricing.monthly).total ?? 0;
+		return priceRows(dayModelRows(record, day), day, pricing.fullFor(day), priceOptsOf(pricing)).total ?? 0;
 	} catch {
 		return 0;
 	}
@@ -216,9 +230,17 @@ export function dayCost(record, day, pricing) {
 export function dayEstimatedOf(record, day, pricing) {
 	const rows = dayModelRows(record, day);
 	if (!pricing.costEnabled || rows.length === 0) return false;
-	const full = costOf(rows, pricing.fullFor(day), pricing.fx, pricing.monthly);
-	const strict = costOf(rows, pricing.strictFor(day), pricing.fx, pricing.monthly);
-	return full.total !== null && (strict.total === null || full.total - strict.total > 1e-9);
+	const full = priceRows(rows, day, pricing.fullFor(day), priceOptsOf(pricing));
+	const strict = priceRows(rows, day, pricing.strictFor(day), priceOptsOf(pricing));
+	return estimatedTotalsOf(full.total, strict.total);
+}
+
+/** Core-pricing options assembled from the TUI pricing context (passed to
+ *  window-pricing.js; `flattenOffPeakDay` stays false — the fold's tier
+ *  split is trusted as-is, the web face's defensive flat-off re-derivation
+ *  is one of the two deliberate divergences). */
+function priceOptsOf(pricing) {
+	return { fx: pricing.fx, monthly: pricing.monthly, monthlySet: pricing.monthlySet };
 }
 
 /** The four-state 计价 label for ONE (day, model) row — 按量 / 估算 / 包月 /
@@ -228,18 +250,18 @@ export function pricingLabelOf(row, day, pricing) {
 	if (pricing.monthlySet.has(splitModelKey(row.key).provider)) return "包月";
 	let full;
 	try {
-		full = costOf([row], pricing.fullFor(day), pricing.fx, pricing.monthly);
+		full = priceRow(row, day, pricing.fullFor(day), priceOptsOf(pricing));
 	} catch {
 		return "未定价";
 	}
-	if (full.total === null) return "未定价";
+	if (full.state === "unpriced") return "未定价";
 	let strict;
 	try {
-		strict = costOf([row], pricing.strictFor(day), pricing.fx, pricing.monthly);
+		strict = priceRow(row, day, pricing.strictFor(day), priceOptsOf(pricing));
 	} catch {
 		return "估算";
 	}
-	return strict.total === null ? "估算" : "按量";
+	return strict.state === "unpriced" ? "估算" : "按量";
 }
 
 /** Session title: the projection cache's `title` row (the same global
@@ -260,8 +282,19 @@ function sessionTitleOf(ctx, header, record = null) {
 }
 
 /** One value of a session's cached projection row, or null — zero-I/O
- *  when the cache service is absent and never throwing into the caller. */
+ *  when the cache service is absent and never throwing into the caller.
+ *  Serves both host generations: 0.3+ views the registry's checkpoint rows,
+ *  0.2.x still has `sessionProjectionCache.cachedSnapshot`. */
 function cachedValue(ctx, header, key) {
+	try {
+		const projections = ctx.get("sessionProjections", false);
+		if (typeof projections?.getProjectionsFromCache === "function") {
+			const value = projections.getProjectionsFromCache(header, [key])?.values?.[key];
+			if (value !== undefined) return value;
+		}
+	} catch {
+		return null;
+	}
 	const cache = ctx.get("sessionProjectionCache", false);
 	if (typeof cache?.cachedSnapshot !== "function") return null;
 	try {
@@ -431,16 +464,16 @@ export function viewSlice(record, days, pricing) {
 	let maxTok = 0, maxCost = 0, tokens = 0, costTotal = 0;
 	let activeDays = 0, estimatedDays = 0;
 	const classByModel = new Map(); // key → { key, model, provider, state, cost, tok, estimated }
+	const priceOpts = priceOptsOf(pricing);
 	for (const day of days) {
 		const tok = tokSum(record?.byDay?.[day]);
 		let cost = 0, dayEstimated = false;
 		const dayRows = dayModelRows(record, day);
 		if (pricing.costEnabled && dayRows.length > 0) {
-			const full = costOf(dayRows, pricing.fullFor(day), pricing.fx, pricing.monthly);
-			const strict = costOf(dayRows, pricing.strictFor(day), pricing.fx, pricing.monthly);
+			const full = priceRows(dayRows, day, pricing.fullFor(day), priceOpts);
+			const strict = priceRows(dayRows, day, pricing.strictFor(day), priceOpts);
 			cost = full.total ?? 0;
-			dayEstimated = full.total !== null
-				&& (strict.total === null || full.total - strict.total > 1e-9);
+			dayEstimated = estimatedTotalsOf(full.total, strict.total);
 			if (dayEstimated) estimatedDays += 1;
 			for (const row of dayRows) {
 				const meta = splitModelKey(row.key);
@@ -452,14 +485,15 @@ export function viewSlice(record, days, pricing) {
 				if (pricing.monthlySet.has(entry.provider)) {
 					entry.state = "monthly"; // flat subscription: zero marginal cost by design
 				} else {
-					const f = costOf([row], pricing.fullFor(day), pricing.fx, pricing.monthly);
-					const s = costOf([row], pricing.strictFor(day), pricing.fx, pricing.monthly);
-					if (f.total === null) entry.state = "unpriced";
-					else if (s.total === null || f.total - s.total > 1e-9) {
+					const f = priceRow(row, day, pricing.fullFor(day), priceOpts);
+					const s = priceRow(row, day, pricing.strictFor(day), priceOpts);
+					const cls = rowStateOf(f, s);
+					if (cls.state === "unpriced") entry.state = "unpriced";
+					else if (cls.state === "estimated") {
 						if (entry.state === "priced") entry.state = "estimated";
 						entry.estimated = true;
 					}
-					entry.cost += f.total ?? 0;
+					entry.cost += roundCny(f.cny);
 				}
 				classByModel.set(row.key, entry);
 			}

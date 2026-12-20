@@ -4,6 +4,7 @@
  * attribution math the quota card renders. Pure ms/record math —
  * the bundle cannot import node-side modules.
  */
+import { dayStart } from "../pricing/keys.js";
 export type WindowedRecord = {
     project?: string | null;
     /**
@@ -26,9 +27,9 @@ export type WindowedRecord = {
  * @property {Object.<string, Object.<string, any>>} [modelsByDay] - day → model → tokens.
  * @property {Object.<string, Object.<string, Object.<string, any>>>} [hoursByDay] - day → `HH` → model → tokens.
  */
-/** Local midnight (epoch ms) of a `YYYY-MM-DD` day key (view-model copy of
- *  the host aggregate helper; the bundle cannot import node-side modules). */
-export declare function quotaDayStart(day: any): number;
+/** Local midnight (epoch ms) of a `YYYY-MM-DD` day key — `keys.js`'s
+ *  `dayStart` under its quota-surface name. */
+export declare const quotaDayStart: typeof dayStart;
 export declare const quotaEmpty: () => {
     input: number;
     output: number;

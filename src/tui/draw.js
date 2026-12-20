@@ -6,7 +6,7 @@
  */
 
 import { tokSum } from "./data.js";
-import { clockOf, activeCurrency, fmtTokens, moneyCny } from "../view.js";
+import { clockOf, activeCurrency, fmtTokens, moneyCny } from "./data.js";
 
 // One abbreviation across both faces now — fmtTokens carries the B tier the
 // TUI ladder lacked (1.5e9 printed 1500.0M here, 1.5B on the web).

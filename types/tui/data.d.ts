@@ -7,6 +7,10 @@
  * through the facade). String/draw primitives live in ./draw.js; the React
  * scene and the plugin wiring live in ./scene.js.
  */
+import { localDay, dayStart } from "../aggregate.js";
+import { costOf, clockOf, activeCurrency, fmtTokens, moneyCny, FOOT_WARN_PCT, pickFootSource, quotaLeadWindow, shiftDay, splitModelKey } from "../view.js";
+export { costOf, clockOf, activeCurrency, fmtTokens, moneyCny, FOOT_WARN_PCT, pickFootSource, quotaLeadWindow, shiftDay, splitModelKey, };
+export { localDay, dayStart };
 export declare function tokSum(t: any): any;
 /** Session-id equality tolerant to prefix/suffix drift between the
  *  sessionQuery listing and the channel's live sessionId.

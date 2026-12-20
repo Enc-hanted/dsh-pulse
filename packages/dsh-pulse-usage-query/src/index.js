@@ -16,7 +16,7 @@
  * conversation content: aggregate numbers plus short identifiers only
  * (structurally enforced by test/shape-test.mjs).
  *
- * Requires the `dsh-pulse` peer (0.6.1) to be mounted in the same profile:
+ * Requires the `dsh-pulse` peer (0.7.0) to be mounted in the same profile:
  * the fold reads its `pulseUsage` projections. In a host, the peer import is
  * resolved through the loader's linked-root interception of
  * `peerDependencies` names; the aggregation core itself (src/tool.js) stays

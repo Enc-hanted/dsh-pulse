@@ -6,7 +6,7 @@
  * and lives only in one outbound Authorization header — never in a
  * response, a log line, an error message, or the store. Only parsed money
  * totals persist, as rolling snapshots in a storage-domain global
- * (opened through ./rolling-domain.js). The connection facts (per-route
+ * (opened through ./shared/storage.js). The connection facts (per-route
  * `apiKeyEnv` / `baseURL` overrides) arrive as the `deepseekSection`
  * accessor — the host half owns the settings seam, the service owns the wire.
  */

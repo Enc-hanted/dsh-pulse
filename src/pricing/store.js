@@ -8,8 +8,8 @@
 
 import { z as zv } from "zod";
 import { defineDomain } from "@deepseek-ai/dsh-storage-domain";
-import { openRollingGlobalDomain } from "../rolling-domain.js";
-import { applyCard, resetCard } from "../pricing-facts.js";
+import { openRollingGlobalDomain } from "../shared/storage.js";
+import { applyCard, resetCard } from "./facts.js";
 import { validateCard } from "./card-schema.js";
 
 /**

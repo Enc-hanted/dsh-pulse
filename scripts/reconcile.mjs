@@ -31,7 +31,7 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 import { foldEvents, projectOf, validDay } from "../src/aggregate.js";
-import { localDay, shiftDay, splitModelKey } from "../src/view/keys.js";
+import { localDay, shiftDay, splitModelKey } from "../src/pricing/keys.js";
 
 /** zstd frame magic, little-endian (`28 b5 2f fd`). */
 const ZSTD_MAGIC = 0xfd2fb528;

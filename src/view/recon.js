@@ -4,12 +4,12 @@
  * and the per-family rollup the recon table renders.
  */
 
-import { rangeKeys, splitModelKey } from "./keys.js";
-import { EMPTY_MODEL_ROW, EMPTY_TOKENS } from "./build-view.js";
-import { AUX_PRICE_AS, AUX_SHAPE, addTokens, auxDayUsage, auxShapeOf } from "./aux-calls.js";
-import { familyRouteOf, isOfficialProvider, rollupKeyOf } from "./routes.js";
-import { DEFAULT_USD_TO_CNY, priceTier, resolveRates, ruleFor, ruleMaps, tierSide } from "./pricing-engine.js";
-import { isOffPeakDay, officialRulesFor } from "./official-pricing.js";
+import { rangeKeys, splitModelKey } from "../pricing/keys.js";
+import { EMPTY_MODEL_ROW, EMPTY_TOKENS, addTokens } from "../pricing/tokens.js";
+import { AUX_PRICE_AS, AUX_SHAPE, auxDayUsage, auxShapeOf } from "../pricing/aux-calls.js";
+import { familyRouteOf, isOfficialProvider, rollupKeyOf } from "../pricing/model-routes.js";
+import { DEFAULT_USD_TO_CNY, priceTier, resolveRates, ruleFor, ruleMaps, tierSide } from "../pricing/engine.js";
+import { isOffPeakDay, officialRulesFor } from "../pricing/official.js";
 
 /** Drift/calibration absolute floor (CNY): below this a gap is settlement
  *  noise — a relative percentage on a near-zero day means nothing. */

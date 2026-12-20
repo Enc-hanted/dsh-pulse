@@ -81,6 +81,84 @@ test("same layers → same window money, tier-aware on both sides", () => {
 	approx(view.bucketCosts[1].peak + view.bucketCosts[1].offpeak, 12, "web day-2 flat fallback");
 });
 
+/** Per-model window cost on the web side: the cost trend's day buckets are
+ *  where buildView accumulates per-model money. */
+const webModelCost = (view) => {
+	const map = new Map();
+	for (const bucket of view.bucketCosts) {
+		for (const [key, row] of bucket.byModel) map.set(key, (map.get(key) ?? 0) + row.cost);
+	}
+	return map;
+};
+const tuiModelOf = (slice, key) => slice.models.find((m) => m.key === key) ?? null;
+
+/** Four-state fixture on one post-GA weekday: user-ruled PRO (tiered),
+ *  officially-scheduled FLASH (flat row), a no-rule GHOST and a monthly-
+ *  subscription model — every classification the two faces must agree on. */
+const FLASH = `${MODEL_SEP}deepseek-v4-flash`;
+const GHOST = "ghost-model";
+const MONTHLY_KEY = `mo-prov${MODEL_SEP}sub-model`;
+const tok = (input) => ({ input, output: 0, cacheRead: 0, cacheWrite: 0 });
+const statesRecord = {
+	byDay: { "2026-08-20": tok(2_500_000) },
+	modelsByDay: { "2026-08-20": {
+		[PRO]: tok(1_000_000),
+		[FLASH]: tok(1_000_000),
+		[GHOST]: tok(250_000),
+		[MONTHLY_KEY]: tok(250_000),
+	} },
+	tiersByDay: { "2026-08-20": { [PRO]: {
+		input: { peak: 1_000_000, offpeak: 0 },
+		output: { peak: 0, offpeak: 0 },
+		cacheRead: { peak: 0, offpeak: 0 },
+		cacheWrite: { peak: 0, offpeak: 0 },
+	} } },
+	hoursByDay: {}, turnsByDay: {}, toolCallsByDay: {}, firstDay: null,
+};
+const monthlyStrictPricing = {
+	...base, monthly: ["mo-prov"], monthlySet: new Set(["mo-prov"]), strictFor, fullFor: strictFor,
+};
+const monthlyEstimatePricing = { ...monthlyStrictPricing, fullFor };
+const STATE_DAY = ["2026-08-20"];
+
+test("per-model four-state classification and cost agree (strict layer)", () => {
+	const slice = viewSlice(statesRecord, STATE_DAY, monthlyStrictPricing);
+	const view = buildView([statesRecord], { granularity: "day", from: STATE_DAY[0], to: STATE_DAY[0], pricing: [RULE], fx: FX, monthly: ["mo-prov"] });
+	const webCost = webModelCost(view);
+	// TUI-side states: 按量 / 未定价 / 包月, each exactly once.
+	const stateOf = (key) => tuiModelOf(slice, key)?.state;
+	assert.equal(stateOf(PRO), "priced");
+	assert.equal(stateOf(FLASH), "priced");
+	assert.equal(stateOf(GHOST), "unpriced");
+	assert.equal(stateOf(MONTHLY_KEY), "monthly");
+	assert.deepEqual([...slice.unpriced], ["ghost-model"]);
+	// Per-model money agrees (web has no byModel row for monthly/unpriced → 0).
+	for (const key of [PRO, FLASH, GHOST, MONTHLY_KEY]) {
+		const entry = tuiModelOf(slice, key);
+		approx(entry.cost, webCost.get(key) ?? 0, `per-model cost ${key}`);
+	}
+	// Absolute anchors: PRO tiers 1M peak @¥8; FLASH flat 1M @¥1.5 (08-17
+	// schedule); monthly + unpriced contribute zero. Window total ¥9.5.
+	approx(tuiModelOf(slice, PRO).cost, 8, "PRO tiered anchor");
+	approx(tuiModelOf(slice, FLASH).cost, 1.5, "FLASH schedule anchor");
+	approx(slice.costTotal, 9.5, "TUI window total");
+	approx(view.cost.total, 9.5, "web window total");
+});
+
+test("per-model cost agrees under the full layer too (post-GA days)", () => {
+	const sliceFull = viewSlice(statesRecord, STATE_DAY, monthlyEstimatePricing);
+	const sliceStrict = viewSlice(statesRecord, STATE_DAY, monthlyStrictPricing);
+	const view = buildView([statesRecord], { granularity: "day", from: STATE_DAY[0], to: STATE_DAY[0], pricing: [RULE], fx: FX, monthly: ["mo-prov"] });
+	const webCost = webModelCost(view);
+	for (const key of [PRO, FLASH, GHOST, MONTHLY_KEY]) {
+		const full = tuiModelOf(sliceFull, key);
+		const strict = tuiModelOf(sliceStrict, key);
+		approx(full.cost, strict.cost, `full==strict cost ${key}`);
+		assert.equal(full.state, strict.state, `full==strict state ${key}`);
+		approx(full.cost, webCost.get(key) ?? 0, `full==web cost ${key}`);
+	}
+});
+
 test("the GA-gap estimate layer is the ONE deliberate TUI/web divergence", () => {
 	const flashDay = "2026-08-03"; // Monday, before the v4 schedule's billing-effective date
 	const flash = {
@@ -95,6 +173,14 @@ test("the GA-gap estimate layer is the ONE deliberate TUI/web divergence", () =>
 	assert.equal(sliceFull.windowCost.estimated, true);
 	assert.equal(sliceStrict.costTotal, 0, "strict layer prices it at zero on both faces");
 	assert.ok(view.cost.total === null || view.cost.total === 0, "web face (strict) shows no money here");
+	// Per-model pin of the same divergence: the TUI's estimate layer labels
+	// the flash row 估算 with real money; the web face (strict only) has no
+	// money for it at all.
+	const flashEntry = sliceFull.models.find((m) => m.model === "deepseek-v4-flash");
+	assert.equal(flashEntry?.state, "estimated");
+	assert.equal(flashEntry?.estimated, true);
+	assert.ok(flashEntry?.cost > 0, "estimate layer contributes the flash row's money");
+	assert.ok((webModelCost(view).get(`${MODEL_SEP}deepseek-v4-flash`) ?? 0) === 0, "web side prices no flash money");
 });
 
 test("user overlay wins over the official schedule on both faces", () => {

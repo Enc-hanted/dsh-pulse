@@ -1,11 +1,11 @@
 import { strict as assert } from "node:assert";
-import { SEED_CARD, applyCard, resetCard, activeCard, PEAK_HOURS, PROVIDER_SPECS } from "../src/pricing-facts.js";
+import { SEED_CARD, applyCard, resetCard, activeCard, PEAK_HOURS, PROVIDER_SPECS } from "../src/pricing/facts.js";
 import { validateCard } from "../src/pricing/card-schema.js";
 import { cardDiff, credentialRoutingDiff } from "../src/pricing/card.js";
-import { officialRulesFor, isOffPeakDay } from "../src/view/official-pricing.js";
+import { officialRulesFor, isOffPeakDay } from "../src/pricing/official.js";
 import { effectivePricing } from "../src/host/pricing-config.js";
 import { buildView } from "../src/view.js";
-import { auxDayUsage } from "../src/view/aux-calls.js";
+import { auxDayUsage } from "../src/pricing/aux-calls.js";
 
 // --- validation: the seed passes; malformed cards fail at the boundary ----
 assert.doesNotThrow(() => validateCard(SEED_CARD));

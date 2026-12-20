@@ -19,7 +19,7 @@ Node ≥ 22.19。
 
 ```bash
 npm ci              # lockfile 已提交，复现审计过的依赖树
-npm test            # 先 build，再串跑 12 个套件
+npm test            # 先 build，再串跑 14 个套件
 npm run typecheck   # CI 门槛的 checkJs（noEmit）
 npm run build       # esbuild 重建 lib/client.js（入口 src/client/main.js）
 npm run build:types # tsc 从 JSDoc 生成 types/（仅声明）
@@ -45,6 +45,8 @@ npm run build:types # tsc 从 JSDoc 生成 types/（仅声明）
 | `test/golden-test.mjs` | TUI/web 一致性：同一 fixture 走 `viewSlice` 与 `buildView` 须产出相同 token 与金额 |
 | `test/style-test.mjs` | CSS/JSX 类名双向锁 + locale/文案纪律（`anomaly.*` 禁建议性词汇） |
 | `test/manifest-test.mjs` | 版本戳一致、`/` 菜单单行、无宿主 patch、席位台账、locale/图标契约、接缝必须 peer、发布清单无测试 |
+| `test/layering-test.mjs` | 模块依赖方向、已知循环债只减不增、公开导出面锁定 |
+| `test/client-stores-test.mjs` | 客户端共享 store 的表征测试：主题、宽度、面板、浮层、payload 缓存、进度流、错误与失效 |
 
 CI（`.github/workflows/test.yml`）在 ubuntu-latest 与 windows-latest（Node 22.19）上跑 `npm ci → npm run typecheck → npm test`。
 
@@ -53,23 +55,24 @@ CI（`.github/workflows/test.yml`）在 ubuntu-latest 与 windows-latest（Node 
 ```
 src/index.js          宿主插件：投影单元、HTTP 路由、设置、启动接缝日志
 src/aggregate.js      折叠：会话日志 → 逐会话记录 → pulseUsage state
-src/view/             纯派生数据：build-view、定价引擎、对账、额度估算、异常
-src/pricing/          数据卡 ratecard.json + 校验 card-schema.js + diff/拉取 card.js + 存储 store.js + HTTP 路由 routes.js + 服务 index.js
-src/pricing-facts.js  卡事实的运行时 derive（价目、峰谷、节假日、按次费）
+src/view/             纯派生数据：build-view、对账、额度估算、异常
+src/pricing/          计费域：纯领域 facts.js / engine.js / official.js / keys.js / model-routes.js / tokens.js / aux-calls.js + 数据卡 ratecard.json + 校验 card-schema.js + diff/拉取 card.js + 存储 store.js + HTTP 路由 routes.js + 服务 index.js
 src/quota-adapters/   额度 SPI：spec-engine.js 解析卡内声明式供应商 spec，types.js 契约
 src/balance-service.js  官方余额出站查询
 src/quota-service.js    订阅额度出站查询
-src/http-helpers.js   共享守卫与助手：同源、拒重定向、环回 http、请求体读取 readBody
-src/client/           web UI 源码（esbuild → lib/client.js）
+src/shared/           中立层：http.js 共享守卫与助手（同源、拒重定向、环回 http、readBody）、storage.js 滚动存储域、quick-reader.js 快显注册表
+src/client/           web UI 源码（esbuild → lib/client.js；含观测台、会话「用量」页、图表与页面内数据缓存）
 src/tui/              终端面：scene、data、draw、strip
 src/host/             schemastery 配置 schema 与定价配置
 lib/client.js         已提交的客户端 bundle（npm run build 重建）
 types/                生成的声明（npm run build:types）
 types-shims/          少数 Node/peer 模块的类型补齐
 locale/               zh/en 文案字典（en.json / zh.json）
+assets/               图标、Logo 与 README 截图
+docs/                 面向用户的配置、兼容性、开发与定价卡文档（`docs/en/` 为英文）
 test/                 套件与 fixture
 packages/             可选 usage_query 配套包
-scripts/              build-client.mjs、record-quota-fixture.mjs、reconcile.mjs
+scripts/              构建（build-client / build-canvas-demo）、fixture 录制、对账、性能基线、截图矩阵脚本
 ```
 
 数据卡的字段语义与约束见 [RATECARD](./RATECARD.md)。

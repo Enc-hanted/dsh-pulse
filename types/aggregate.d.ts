@@ -19,8 +19,8 @@
  * @module dsh-pulse/aggregate
  */
 import { z } from "zod";
-import { BEIJING_OFFSET_MS, PEAK_HOURS } from "./pricing-facts.js";
-import { dayStart, localDay } from "./view/keys.js";
+import { BEIJING_OFFSET_MS, PEAK_HOURS } from "./pricing/facts.js";
+import { dayStart, localDay } from "./pricing/keys.js";
 export { dayStart, localDay };
 /**
  * Project label from a session working directory: the trailing `depth`
@@ -216,6 +216,7 @@ export declare const pulseUsageStateSchema: z.ZodObject<{
     firstDay: z.ZodNullable<z.ZodString>;
     lastTurn: z.ZodNullable<z.ZodNumber>;
     inheritedEventCount: z.ZodNumber;
+    lastAt: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
 }, z.core.$strict>;
 export { BEIJING_OFFSET_MS, PEAK_HOURS };
 /**
@@ -230,8 +231,10 @@ export declare function estimateTokens(text: any): number;
  *  the official hours; an explicit empty array is meaningful — "no peak
  *  hours", i.e. flat pricing — and survives; a non-empty array whose entries
  *  are all invalid falls back to the official hours (garbage never becomes
- *  "flat" silently). Never throws from the fold over bad settings. */
-export declare function normalizePeakHours(hours: any): any[];
+ *  "flat" silently). Never throws from the fold over bad settings. The
+ *  single home is pricing/facts.js (next to `PEAK_HOURS`); re-exported so
+ *  existing aggregate imports keep working. */
+export { normalizePeakHours } from "./pricing/facts.js";
 /** `"peak"` | `"offpeak"` pricing tier of a timestamp under the given peak
  *  hours (Beijing time, hour granularity). Accepts an hour array or the Set
  *  the projection materializes; defaults to the official windows. The
@@ -304,6 +307,11 @@ export type WindowedRecord = {
      * - earliest attributed day.
      */
     firstDay?: string | null;
+    /**
+     * - the newest event time the fold saw (ms); the
+     * session rows' relative label reads from it, absent on pre-15 rows.
+     */
+    lastAt?: number;
     /**
      * - the windowed record's anchor day.
      */
@@ -386,6 +394,8 @@ export type WindowedRecord = {
  * @property {string|null} [title]
  * @property {number} [delegationDepth]
  * @property {string|null} [firstDay] - earliest attributed day.
+ * @property {number} [lastAt] - the newest event time the fold saw (ms); the
+ *   session rows' relative label reads from it, absent on pre-15 rows.
  * @property {string|null} [day] - the windowed record's anchor day.
  * @property {Object.<string, any>} [byDay] - day → token totals.
  * @property {Object.<string, Object.<string, any>>} [modelsByDay] - day → model → tokens.
@@ -410,8 +420,10 @@ export type WindowedRecord = {
  *  model, and `plugin:timeline/request` at least carries its call. 12 was
  *  the fork-aware fold: a seeded session's inherited prefix stops counting,
  *  so every row persisted before it replays from its log. 11 added the tool
- *  histogram. */
-export declare const PULSE_STATE_VERSION = 14;
+ *  histogram. 15 stamps every fold with `lastAt` — the newest event time the
+ *  unit has seen — so the session list's relative label reads from a real
+ *  instant; rows persisted before it replay once from their logs. */
+export declare const PULSE_STATE_VERSION = 15;
 /**
  * The `pulseUsage` projection unit for `ctx.sessionProjections.register`.
  *
@@ -563,11 +575,14 @@ export declare function sliceRecord(record: WindowedRecord, fromDay: string, toD
  * @param {string} [options.id] - session id echoed into the result.
  * @param {{id?: string|null, createdAt?: number|null, cwd?: string|null, origin?: string, parentSession?: string|null, delegationDepth?: number}} [options.header] - the session header (identity fields).
  * @param {number} [options.inheritedEventCount] - the fork cut: events with a lower `seq` are the parent's and stay out.
- * @returns {{id: string|null, header: object, events: Array, turns: Array, aux: Array}}
+ * @param {(progress: {phase: string, done: number, total: number}) => void} [options.onProgress] - optional real progress: raw log scan (`events`) then per-turn detail build (`steps`).
+ * @returns {{id: string|null, header: object, events: Array, turns: Array, turnDetails: Array, aux: Array}}
  *   `events` = `[{t, i, o, cr, cw, key}]` sorted by time; `turns` =
  *   `[{start, end, preview}]` in time order, where `preview` is the turn's
  *   opening user message flattened and capped to 40 code points (null when
- *   the turn carries no user text); `aux` = `[{t, kind, key?, in?, out?}]`
+ *   the turn carries no user text); `turnDetails` = one deep-dive ledger per
+ *   turn (full prompt, steps with token buckets/text, paired tool calls);
+ *   `aux` = `[{t, kind, key?, in?, out?}]`
  *   with `kind` one of `search`, `title`, `timeline` (a report request),
  *   `timeline-report` (a summary that landed), `timeline-failure`.
  */
@@ -575,7 +590,7 @@ export declare function timelineEvents(events: Array<{
     type?: string;
     time?: number;
     data?: any;
-}>, { id, header, inheritedEventCount }?: {
+}>, { id, header, inheritedEventCount, onProgress }?: {
     id?: string;
     header?: {
         id?: string | null;
@@ -586,11 +601,17 @@ export declare function timelineEvents(events: Array<{
         delegationDepth?: number;
     };
     inheritedEventCount?: number;
+    onProgress?: (progress: {
+        phase: string;
+        done: number;
+        total: number;
+    }) => void;
 }): {
     id: string | null;
     header: object;
     events: any[];
     turns: any[];
+    turnDetails: any[];
     aux: any[];
 };
 /**

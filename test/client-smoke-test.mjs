@@ -1865,8 +1865,11 @@ try {
 					"the overview layer is the shared frame");
 				assert.ok(els(uh.tree).some((el) => String(el.props?.className ?? "").split(" ").includes("dp_uvStageMetaSlot")),
 					"overview reserves the same fourth meta row so its curve bottom stays on the Step grid");
-				assert.ok(cssNow.includes(".dp_uvStageLayerTurn .dp_uvMixHead{flex:none;flex-wrap:wrap;row-gap:4px;min-height:30px;align-items:center;box-sizing:border-box}.dp_uvStageLayerOverview>.dp_uvPlotHead{min-height:30px;box-sizing:border-box}"),
-					"overview header and StepMix header share the same 30px top-row box");
+				assert.ok(cssNow.includes(".dp_uvStageLayerTurn .dp_uvMixHead{flex:none;flex-wrap:wrap;row-gap:4px;min-height:30px;align-items:center;box-sizing:border-box}.dp_uvStageLayerOverview>.dp_uvPlotHead{min-height:30px;align-items:center;box-sizing:border-box}"),
+					"overview header and StepMix header share the same 30px top-row box and vertical centering");
+				const auxBillCss = cssNow.slice(cssNow.indexOf(".dp_auxBill{"), cssNow.indexOf(".dp_auxBillName{"));
+				assert.ok(auxBillCss.includes("align-items:center") && auxBillCss.includes("gap:4px 8px") && !auxBillCss.includes("border:") && !auxBillCss.includes("padding:"),
+					"aux bill is a borderless stage header: its text and curve controls share one centered row");
 				assert.ok(cssNow.includes(".dp_uvMixMetaRow{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap"), "legend and footer share a wrapping meta row");
 				assert.equal(cssNow.includes(".dp_uvMixThumb{"), false, "the thumbnail/slider CSS is removed");
 				assert.equal(cssNow.includes(".dp_curveHintSlot{"), false, "the blank hint-slot CSS is removed");

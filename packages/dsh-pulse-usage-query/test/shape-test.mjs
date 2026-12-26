@@ -25,7 +25,7 @@ import { dirname, join } from "node:path";
 import { buildStats } from "../../../src/index.js";
 import { dayStart, localDay, validDay } from "../../../src/aggregate.js";
 import { costOf, recordTokens, sessionModelRows } from "../../../src/view.js";
-import { usageQueryInput, usageQueryTool, USAGE_QUERY_DESCRIPTION, USAGE_QUERY_NAME } from "../src/tool.js";
+import { createUsageConfigResolver, usageQueryInput, usageQueryTool, USAGE_QUERY_DESCRIPTION, USAGE_QUERY_NAME } from "../src/tool.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -321,6 +321,49 @@ function walkStrings(value, where) {
 	}
 }
 
+// --- config resolution: runtime service → settings fallback → package config --
+{
+	const state = { costEnabled: true };
+	const runtime = { resolveConfig: () => state };
+	// a live pulseRuntime wins and stays live across mutations
+	const live = createUsageConfigResolver({ get: (name) => (name === "pulseRuntime" ? runtime : null) }, { costEnabled: false });
+	assert.equal(live().costEnabled, true, "the runtime service wins");
+	assert.equal(live().costEnabled, true);
+	state.costEnabled = false;
+	assert.equal(live().costEnabled, false, "each call re-reads the live config");
+	// a runtime that yields no valid object falls back to the package config
+	const broken = createUsageConfigResolver({ get: () => ({ resolveConfig: () => null }) }, { fallback: true });
+	assert.deepEqual(broken(), { fallback: true }, "an invalid runtime answer falls back");
+	// classic settings generation (register arity ≥ 2 + get)
+	const classic = {
+		register: function register(ns, schema) { return { get: () => schema }; },
+		get: (ns) => (ns === "pulse" ? { costEnabled: false, usdToCny: 7.1 } : undefined),
+	};
+	assert.equal(createUsageConfigResolver({ get: (n) => (n === "settings" ? classic : null) }, {})().usdToCny, 7.1,
+		"classic settings get(\"pulse\") is read");
+	// forms settings generation (describe rows)
+	const forms = { describe: () => [{ ns: "other", value: {} }, { ns: "pulse", value: { costEnabled: false } }] };
+	assert.equal(createUsageConfigResolver({ get: (n) => (n === "settings" ? forms : null) }, {})().costEnabled, false,
+		"forms settings describe() row is read");
+	// nothing available → the package's own config
+	assert.deepEqual(createUsageConfigResolver({}, { pkg: 1 })(), { pkg: 1 }, "bare ctx falls to the package config");
+	// a late-arriving pulseRuntime is adopted through ctx.inject, and dropped on teardown
+	let deliver = null;
+	const late = createUsageConfigResolver({
+		inject: (deps, callback) => { deliver = callback; },
+		get: () => null,
+	}, { costEnabled: "fallback" });
+	assert.equal(late().costEnabled, "fallback", "before the runtime mounts the fallback holds");
+	let teardown = null;
+	deliver({
+		pulseRuntime: { resolveConfig: () => ({ costEnabled: true }) },
+		effect: (fn) => { teardown = fn(); return () => teardown(); },
+	});
+	assert.equal(late().costEnabled, true, "the subscribed runtime is adopted");
+	teardown?.();
+	assert.equal(late().costEnabled, "fallback", "fiber teardown drops the runtime reference");
+}
+
 // --- no self-enablement: the Cordis shell's static surface --------------------
 {
 	const shell = readFileSync(join(here, "..", "src", "index.js"), "utf8");
@@ -331,8 +374,8 @@ function walkStrings(value, where) {
 	assert.ok(!shell.includes("webServer"), "registers no HTTP route");
 	const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"));
 	assert.equal(pkg.name, "dsh-pulse-usage-query");
-	assert.equal(pkg.version, "0.1.1");
-	assert.deepEqual(pkg.peerDependencies, { "dsh-pulse": "0.7.0" });
+	assert.equal(pkg.version, "0.1.2");
+	assert.deepEqual(pkg.peerDependencies, { "dsh-pulse": "0.7.1" });
 }
 
 console.log("usage-query shape test: all assertions passed");

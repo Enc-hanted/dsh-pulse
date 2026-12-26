@@ -11,6 +11,7 @@ import { useEscape } from "./stores/escape.js";
 import { focusProjectLabel } from "./stats-utils.js";
 import { PulseDashboard } from "./dashboard.js";
 import { PulseProgress, progressText } from "./pulse-progress.js";
+import { InlinePending, useLoadingFrame } from "./loading.js";
 import { PricingPage } from "./settings.js";
 import { ComparePage } from "./compare.js";
 import { PanelsPage } from "./panels.js";
@@ -399,8 +400,16 @@ import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footSh
 			}, [classic]);
 			const today = localDay(Date.now());
 			const footFrom = shiftDay(today, -6);
-			const footProgress = useStatsProgress(`${footFrom}:${today}`);
-			const { data: footData, error: footError } = useFootWindow(footFrom, today, !classic);
+			const { data: footData, error: footError, refreshing: footRefreshing } = useFootWindow(footFrom, today, !classic);
+			/** 今日段的加载门控（必须在 classic 早退之前调用，hook 顺序固定）：
+			 *  首次无数据时延迟出现、最短停留；停留期数据已到也继续占位，等
+			 *  visible 变 false 再露出数值。classic/关闭/已有数据/错误都不启动。 */
+			const todayLoading = !classic && enabled && footData === null && footError === null;
+			const todayLoadingVisible = useLoadingFrame(todayLoading);
+			/** 有旧数值时的后台刷新：只做安静的行内提示，延迟出现，数据/错误
+			 *  就绪立即撤（minVisible:0）——不换骨架、不制造假“仍在更新”。 */
+			const todayRefreshing = !classic && enabled && footData !== null && footError === null && footRefreshing === true;
+			const todayRefreshingVisible = useLoadingFrame(todayRefreshing, { minVisible: 0 });
 			const [tipOpen, setTipOpen] = useState(false);
 			/** Keyboard-opened tips take focus into the tip's action row (the
 			 *  portaled buttons sit at body END — tab-only access would walk
@@ -456,6 +465,16 @@ import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footSh
 			const now = Date.now();
 			const todayTok = footTodayTokens(sessions, now);
 			const todaySplit = footTodaySplitTokens(sessions, now);
+			/** 今日值槽：错误立即显示 “—”；无数据，或占位已出现仍在最短停留期
+			 *  （即使数据已到），继续占住同宽的槽；其余显示真实数值。 */
+			const todayPlaceholder = footError === null && (footData === null || todayLoadingVisible);
+			/** tip/aria 与可见占位保持同一状态：占位还在屏幕上（无数据，或数据已到
+			 *  但仍在最短停留期）时只说“读取中”，不提前报出未展示的数值；数据
+			 *  真正露出后（visible=false）才报真实值。错误不走 pending，立即 “—”。 */
+			const todayPending = todayPlaceholder;
+			/** 同一 render 内 active 已变 false（数据/错误就绪）就立即撤：hook 的
+			 *  visible state 要等 effect 才回落，不能因此多留一帧假“正在刷新”。 */
+			const todayRefreshShown = todayRefreshing && todayRefreshingVisible && todayPlaceholder === false;
 			const share = source !== null ? footShareOf(sessions, source.kind, source.route, now) : null;
 			const hintGate = footHintShow(share?.share ?? null, loadFootHint());
 			const hint = { ...hintGate, share: share?.share ?? null, show: hintGate.show && !hintMuted && !classic };
@@ -485,6 +504,7 @@ import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footSh
 				onMouseLeave: scheduleTipClose,
 				children: jsx(FootTip, {
 					source, peak, todayTok, todaySplit, hint, t, takeFocus: tipTakeFocus,
+					todayPending,
 					leadWindow, alertWindow: alertShow ? leadWindow : null, onDismissAlert: dismissAlert,
 					onPickSource: () => { setTipOpen(false); openOverlay("panels", null); },
 					onDismissHint: () => { saveFootHint({ dismissed: true }); setHintMuted(true); },
@@ -527,7 +547,7 @@ import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footSh
 					scheduleTipClose();
 				},
 				onFocus: (e) => openTip(focusVisible(e?.target)),
-				"aria-label": footAriaLabel({ source, peak, todayTok, todaySplit, t }),
+				"aria-label": footAriaLabel({ source, peak, todayTok, todaySplit, t, todayPending }),
 				children: [
 					jsx(FootGlyph, { key: "g", source, peak, size: 18, leadPct: leadWindow?.usedPct }),
 					// 数据脸的空态回退入口行：无可用来源时没有数据段可说，
@@ -541,11 +561,15 @@ import { buildView, cacheHitRateOf, costOf, FOOT_ALERT_PCT, footHintShow, footSh
 					wide && value !== null && jsx("span", { key: "v", className: `dp_footValue${footPctClass(leadWindow?.usedPct)}`, children: value }),
 					/** 今日段去单位：标签三级色、数字二级加重——页脚读作数字，
 					 *  单位留给浮层与读屏（footToday 仍是「今日 {v} tok」）。 */
-					wide && source !== null && jsxs("span", { key: "t", className: "dp_footToday", children: [
+					wide && source !== null && jsxs("span", {
+						key: "t", className: "dp_footToday",
+						"aria-busy": todayRefreshShown ? true : undefined,
+						children: [
 						jsx("span", { children: t("footTodayLabel") }),
-						footData === null && footError === null
-							? jsx("span", { className: "dp_footProgress", children: jsx(PulseProgress, { compact: true, progress: footProgress, t, label: t("loading") }) })
+						todayPlaceholder
+							? jsx("span", { className: `dp_footTodaySlot${todayLoadingVisible ? "" : " dp_skHidden"}`, "aria-hidden": true, children: jsx(InlinePending, { className: "dp_footTodaySkel" }) }, "slot")
 							: jsx("b", { className: "dp_footTodayNum", children: footError === null ? fmtTokens(todayTok) : "—" }),
+						todayRefreshShown && jsx("span", { key: "r", className: "dp_footTodayRefreshing", "aria-hidden": true }),
 					] }),
 					/** 纯装饰（aria-hidden，不可聚焦）：指针点它仍直达来源选择
 					 *  ——便利，不是第二个交互元素；键盘与读屏路径走 tip 里的

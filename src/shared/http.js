@@ -43,10 +43,19 @@ export function methodNotAllowed(res, allow) {
 }
 
 /** Loopback hostnames for the pull route's http allowance (URL.hostname,
- *  so IPv6 keeps its brackets — stripped here). */
+ *  so IPv6 keeps its brackets — stripped here). Strict: only `localhost`,
+ *  `*.localhost`, a REAL IPv4 literal inside 127.0.0.0/8 (exactly four
+ *  decimal 0-255 octets, canonical — no leading zeros), and `::1`. A
+ *  lookalike domain (`127.evil.com`, `127.0.0.1.nip.io`) is NOT an IP
+ *  literal and must never ride the http allowance. Pure JS on purpose: no
+ *  node:net, so the shared module stays client-bundleable. */
 export function isLoopbackHost(hostname) {
   const h = String(hostname).toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || h.startsWith("127.");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1") return true;
+  const parts = h.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^[0-9]{1,3}$/.test(p) && (p.length === 1 || p[0] !== "0") && Number(p) <= 255)
+    && parts[0] === "127";
 }
 
 /** 卡源 URL 门禁（pull 路由与 update-check 共用）：scheme 必须是 http(s) —

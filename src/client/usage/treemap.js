@@ -14,11 +14,27 @@ import { UsageFold } from "./turn-page.js";
  * turnItemsOf（前 12 个真实回合的树图条目）。
  */
 
+		/** 树图加载态的静态几何：确定性分块示意（无数据、无颜色语义），
+		 *  外层沿用真实 .dp_uvTm 的宽度/比例/圆角，不复现数据相关布局。 */
+		const TREEMAP_SKELETON_CELLS = Object.freeze([
+			{ x: 0, y: 0, w: 0.38, h: 0.56 }, { x: 0.39, y: 0, w: 0.34, h: 0.34 },
+			{ x: 0.74, y: 0, w: 0.26, h: 0.22 }, { x: 0.39, y: 0.35, w: 0.20, h: 0.27 },
+			{ x: 0.60, y: 0.23, w: 0.16, h: 0.19 }, { x: 0, y: 0.57, w: 0.26, h: 0.43 },
+			{ x: 0.27, y: 0.63, w: 0.18, h: 0.37 }, { x: 0.77, y: 0.23, w: 0.23, h: 0.41 },
+		]);
+
 		/** 回合/家族/子会话 矩形树图：面积 = tokens，颜色 = 主要模型。可点
 		 *  的格子有两类——回合块（turnIndex，进该回合的单轮分析）与家族会
 		 *  话块（sessionId，进「含子代理」第 2 层的该会话回合树图）；把被
-		 *  点格子的矩形一起交出去，供铺开过渡用。 */
-		export function UsageTreemap({ blocks, accentMap, t, activeKey = null, onSelect = null }) {
+		 *  点格子的矩形一起交出去，供铺开过渡用。skeleton 模式用真实
+		 *  .dp_uvTm 容器 + 静态几何小块示意（aria-hidden、不可点）。 */
+		export function UsageTreemap({ blocks, accentMap, t, activeKey = null, onSelect = null, skeleton = false }) {
+			if (skeleton) {
+				return jsx("div", { className: "dp_uvTm", "aria-hidden": "true", children: TREEMAP_SKELETON_CELLS.map((r, i) => jsx("div", {
+					className: "dp_uvTmCell dp_uvSkTmCell",
+					style: { left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` },
+				}, `sk${i}`)) });
+			}
 			if (blocks.length === 0) return null;
 			const rects = usageTreemap(blocks);
 			return jsx("div", { className: "dp_uvTm", children: rects.map((r) => {

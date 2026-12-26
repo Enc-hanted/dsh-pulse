@@ -911,7 +911,7 @@ test("buildDayCsv: header + 单位行 pair, quote-doubled title, honest cost col
 	// Embedded quotes doubled per CSV rules; the dominant hour (14:00) comes
 	// from hoursByDay, and the GA-gap estimate prices as 估算.
 	assert.deepEqual(rows[2], [
-		"sess-1", '"说 ""你好"""', day, "14:00", 3, 1000, "0.0040", "估算",
+		'"sess-1"', '"说 ""你好"""', day, "14:00", 3, 1000, "0.0040", "估算",
 	]);
 	// costEnabled: false drops the money columns entirely.
 	const noCost = buildDayCsv(csvDayData(day), day, { ...makePricing({ estimateModels: ["deepseek-v4-pro"] }), costEnabled: false }, "time", null);
@@ -937,7 +937,23 @@ test("buildWindowRows: per (day, model) rows, zero-use models skipped, pricing l
 	assert.equal(rows.length, 3, "2 header rows + 1 non-zero model row (the zero-use model is skipped)");
 	assert.deepEqual(rows[0], ["date", "provider", "model", "input", "output", "cache_read", "cache_write", "tokens", "cost_cny", "pricing"]);
 	assert.deepEqual(rows[1], ["日期", "厂商", "模型", "输入", "输出", "缓存读", "缓存写", "tokens数", "费用(CNY)", "计价"]);
-	assert.deepEqual(rows[2], [day, "deepseek", '"deepseek-v4-pro"', 1000, 0, 0, 0, 1000, "0.0040", "估算"]);
+	assert.deepEqual(rows[2], [day, '"deepseek"', '"deepseek-v4-pro"', 1000, 0, 0, 0, 1000, "0.0040", "估算"]);
+});
+
+test("buildDayCsv/buildWindowRows: formula-prefixed text cells are defused, original text kept", () => {
+	const day = "2026-06-01";
+	const pricing = makePricing({ estimateModels: ["deepseek-v4-pro"] });
+	// Title starting with `=`: the cell must lead `"'=` and keep the original text.
+	const evil = { ...csvDayData(day), sessions: [{ ...csvDayData(day).sessions[0], title: "=1+1" }] };
+	const dayRows = buildDayCsv(evil, day, pricing, "time", "sess-1");
+	assert.ok(dayRows[2][1].startsWith('"\'='), `title cell must be defused: ${dayRows[2][1]}`);
+	assert.ok(dayRows[2][1].includes("=1+1"), "the original text must survive inside the cell");
+	// Window rows: model starting with `+`.
+	const plusKey = `deepseek${MODEL_SEP}+cmd`;
+	const plusData = { record: { modelsByDay: { [day]: { [plusKey]: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 } } } } };
+	const winRows = buildWindowRows(plusData, [day], pricing);
+	assert.ok(winRows[2][2].startsWith("\"'+"), `model cell must be defused: ${winRows[2][2]}`);
+	assert.ok(winRows[2][2].includes("+cmd"), "the original model text must survive");
 });
 
 test("writeCsv: one sync write, BOM + \\n, no trailing content surprises", () => {

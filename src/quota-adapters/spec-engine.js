@@ -274,8 +274,15 @@ export function specAdapter(spec, { draft = false } = {}) {
   };
   /** @param {import("./types.js").QuotaFetchInput} input */
   const fetchQuota = async ({ host, resolveCredential }) => {
-    const { value: key } = await resolveCredential();
-    const headers = { authorization: spec.auth === "raw" ? key : `Bearer ${key}`, accept: "application/json" };
+    // Null (anonymous draft) or keyless → no Authorization header at all:
+    // a missing credential must never send an empty/bearer-less header
+    // shape, only the bare anonymous request.
+    const resolved = await resolveCredential();
+    const key = typeof resolved?.value === "string" ? resolved.value.trim() : "";
+    const headers = { accept: "application/json" };
+    if (key !== "") {
+      headers.authorization = spec.auth === "raw" ? key : `Bearer ${key}`;
+    }
     const bodies = {};
     await Promise.all((spec.requests ?? []).map(async (request) => {
       const query = request.query !== null && typeof request.query === "object"

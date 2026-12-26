@@ -12,6 +12,16 @@ import { writeFileSync } from "node:fs";
 import { costOf, dayModelRows, pricingLabelOf, splitModelKey } from "./data.js";
 import { dayRowsOf } from "./day-view.js";
 
+/** One CSV cell: strings get quote-wrapped with doubled inner quotes; a
+ *  string that could be read as a formula (leading = + - @, tab or CR) is
+ *  defused with a leading `'` before the wrap, so Excel never executes it.
+ *  Numbers and other non-strings pass through untouched. */
+function csvCell(value) {
+	if (typeof value !== "string") return value;
+	const inner = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+	return `"${inner.replace(/"/g, '""')}"`;
+}
+
 /** Day-level CSV rows: the session ledger for ONE day (2 header rows + one
  *  row per session, titles quote-doubled for embedded quotes). */
 export function buildDayCsv(data, cursor, pricing, sort, currentId) {
@@ -22,8 +32,8 @@ export function buildDayCsv(data, cursor, pricing, sort, currentId) {
 	];
 	for (const r of dayRowsOf(data, cursor, pricing, sort, currentId)) {
 		rows.push([
-			r.id,
-			`"${String(r.title).replace(/"/g, '""')}"`,
+			csvCell(r.id),
+			csvCell(r.title),
 			cursor, r.clock ?? "", r.turns, r.tokens,
 			...(cost ? [r.cost.toFixed(4), r.estimated ? "估算" : "按量"] : []),
 		]);
@@ -47,7 +57,7 @@ export function buildWindowRows(data, days, pricing) {
 			if (tokens === 0) continue;
 			const c = cost ? costOf([row], pricing.fullFor(day), pricing.fx, pricing.monthly).total : null;
 			rows.push([
-				day, meta.provider, `"${String(meta.model).replace(/"/g, '""')}"`,
+				day, csvCell(meta.provider), csvCell(meta.model),
 				row.input ?? 0, row.output ?? 0, row.cacheRead ?? 0, row.cacheWrite ?? 0, tokens,
 				...(cost ? [c === null ? "" : c.toFixed(4), pricingLabelOf(row, day, pricing)] : []),
 			]);

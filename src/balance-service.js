@@ -16,7 +16,7 @@ import { defineDomain } from "@deepseek-ai/dsh-storage-domain";
 import { z as zv } from "zod";
 
 import { openRollingGlobalDomain } from "./shared/storage.js";
-import { json } from "./shared/http.js";
+import { isLoopbackHost, json } from "./shared/http.js";
 
 // --- DeepSeek official balance ------------------------------------------------
 /** Live balance replies are cached this long (the response only — the API
@@ -86,7 +86,13 @@ export function createBalanceService({ ctx, deepseekSection }) {
     if (typeof section?.baseURL === "string" && section.baseURL.length > 0) {
       try {
         const url = new URL(section.baseURL);
-        if (url.protocol === "https:" || url.protocol === "http:") base = url.toString();
+        // The API key rides this URL's Authorization header: https anywhere,
+        // plain http ONLY on a real loopback host (strict isLoopbackHost —
+        // `127.evil.com` etc. are remote names, not loopback). Anything else
+        // keeps the official endpoint; a key never goes to remote plaintext.
+        if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) {
+          base = url.toString();
+        }
       } catch {
         // A malformed override keeps the official endpoint.
       }

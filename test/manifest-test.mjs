@@ -162,4 +162,21 @@ for (const seam of ["@deepseek-ai/dsh-credentials", "@deepseek-ai/dsh-storage-do
     `${seam} must be declared in peerDependencies`);
 }
 
+// Compatibility policy: no DSH version gate. DSH enforces engines.dsh when
+// present and otherwise evaluates every @deepseek-ai/dsh* peer range, so
+// dropping only engines.dsh would let the seam peers keep rejecting a host
+// (e.g. 0.4.0-alpha.1). The tested host versions live in
+// docs/COMPATIBILITY.md; the manifest must not turn them back into a gate.
+assert.equal(manifest.engines?.dsh, undefined,
+  "engines.dsh must stay absent: DSH compatibility is documented by test notes, not enforced by a version range");
+assert.equal(manifest.engines?.node, ">=22.19", "the Node.js floor stays declared");
+for (const seam of ["@deepseek-ai/dsh-credentials", "@deepseek-ai/dsh-storage-domain"]) {
+  assert.equal(manifest.peerDependencies?.[seam], "*",
+    `${seam} peer must not carry a DSH version range (got ${JSON.stringify(manifest.peerDependencies?.[seam])})`);
+}
+const usageQueryManifest = JSON.parse(readFileSync(join(root, "packages", "dsh-pulse-usage-query", "package.json"), "utf8"));
+assert.equal(usageQueryManifest.engines?.dsh, undefined,
+  "the opt-in usage-query package must not gate DSH versions either");
+assert.equal(usageQueryManifest.engines?.node, ">=22.19", "the optional package keeps its Node.js floor");
+
 console.log("manifest-test: version stamp, single menu row and no-dsh-patch invariants hold");

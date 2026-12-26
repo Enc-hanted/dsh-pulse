@@ -5,6 +5,7 @@ import { cacheHitRateOf, costOf, fmtClockMs, moneyCny, splitModelKey } from "../
 import { quotaDur } from "../quota.js";
 import { fmtDurShort } from "./shared.js";
 import { DRAG_START_PX } from "../use-zoom-viewport.js";
+import { SkeletonLine } from "../loading.js";
 
 /**
  * usage/overview.js — 用量页总览区的展示组件（纯移动）。
@@ -16,8 +17,27 @@ import { DRAG_START_PX } from "../use-zoom-viewport.js";
  * 的组合层，不在这里。
  */
 
-		/** 模型分布环图：一个整体切几块，模型数通常 2–4。 */
-		export function UsageDonut({ rows, total, t }) {
+		/** 模型分布环图：一个整体切几块，模型数通常 2–4。skeleton 模式是
+		 *  同一组件、同一套容器的加载变体：外层仍是真实
+		 *  .dp_uvDonutWrap > .dp_uvDonutBox（120×120 槽位），里面放真正
+		 *  占满槽位的圆形 SVG 环（不是圆角矩形），图例沿用真实
+		 *  .dp_uvLegend 行结构；加载态用稳定的典型行数，无数字/颜色/文字。 */
+		export function UsageDonut({ rows, total, t, skeleton = false }) {
+			if (skeleton) {
+				return jsxs("div", { className: "dp_uvDonutWrap", "aria-hidden": "true", children: [
+					jsxs("div", { className: "dp_uvDonutBox dp_uvSkDonutBox", children: [
+						jsx("svg", { viewBox: "0 0 100 100", className: "dp_uvDonutSvg", children:
+							jsx("circle", { cx: 50, cy: 50, r: 42, fill: "none", stroke: "currentColor", strokeWidth: 14 }),
+						}),
+					] }),
+					jsx("div", { className: "dp_uvLegend", children: [0, 1, 2].map((i) => jsxs("div", { className: "dp_uvLegendRow dp_uvSkLegendRow", children: [
+								jsx("span", { className: "dp_uvSwatch dp_uvSkSwatch" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendName" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendNum" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendPct" }),
+					] }, `sk${i}`)) }),
+				] });
+			}
 			const C = 2 * Math.PI * 42;
 			let acc = 0;
 			return jsxs("div", { className: "dp_uvDonutWrap", children: [
@@ -49,8 +69,27 @@ import { DRAG_START_PX } from "../use-zoom-viewport.js";
 			] });
 		}
 
-		/** Token 类型：100% 堆叠横条（缓存读常占八成以上，饼图会被压扁）。 */
-		export function UsageTypeBar({ tokens, total, t }) {
+		/** Token 类型：100% 堆叠横条（缓存读常占八成以上，饼图会被压扁）。
+		 *  skeleton 模式在 total 判断前接住：保留真实 .dp_uvTypeBlock /
+		 *  .dp_uvTypeBar（10px）/ .dp_uvLegend 行结构 / N/A 提示行位置，
+		 *  内容换成静态占位；真实模式行为不变。 */
+		export function UsageTypeBar({ tokens, total, t, skeleton = false }) {
+			if (skeleton) {
+				return jsxs("div", { className: "dp_uvTypeBlock", "aria-hidden": "true", children: [
+					jsx("div", { className: "dp_uvTypeBar", children: [
+						jsx("span", { className: "dp_uvTypeSeg dp_uvSkTypeSeg" }),
+						jsx("span", { className: "dp_uvTypeSeg dp_uvSkTypeSegAlt" }),
+						jsx("span", { className: "dp_uvTypeSeg dp_uvSkTypeSeg" }),
+					] }),
+					jsx("div", { className: "dp_uvLegend", children: [0, 1, 2, 3].map((i) => jsxs("div", { className: "dp_uvLegendRow dp_uvSkLegendRow", children: [
+								jsx("span", { className: "dp_uvSwatch dp_uvSkSwatch" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendName" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendNum" }),
+								jsx(SkeletonLine, { className: "dp_uvSkLegendPct" }),
+					] }, `sk${i}`)) }),
+					jsx("div", { className: "dp_uvNote dp_uvSkNoteRow", children: jsx(SkeletonLine, { className: "dp_uvSkNote" }) }),
+				] });
+			}
 			if (!(total > 0)) return null;
 			const rows = [
 				{ key: "cacheRead", label: t("expCacheRead"), cls: "dp_uvTyCr", value: tokens.cacheRead || 0 },
@@ -77,8 +116,21 @@ import { DRAG_START_PX } from "../use-zoom-viewport.js";
 			] });
 		}
 
-		/** 峰谷：两段条。 */
-		export function UsagePeakBar({ models, t }) {
+		/** 峰谷：两段条。skeleton 模式保留真实 .dp_uvPeakBlock /
+		 *  .dp_uvPeakBar（8px）/ .dp_uvPeakText 的位置与行高。 */
+		export function UsagePeakBar({ models, t, skeleton = false }) {
+			if (skeleton) {
+				return jsxs("div", { className: "dp_uvPeakBlock", "aria-hidden": "true", children: [
+					jsx("div", { className: "dp_uvPeakBar", children: [
+						jsx("span", { className: "dp_uvPeakSeg dp_uvSkPeakSeg" }),
+						jsx("span", { className: "dp_uvPeakSeg dp_uvSkPeakSegAlt" }),
+					] }),
+					jsxs("div", { className: "dp_uvPeakText dp_uvSkPeakRow", children: [
+						jsx(SkeletonLine, { className: "dp_uvSkPeakText" }),
+						jsx(SkeletonLine, { className: "dp_uvSkPeakText" }),
+					] }),
+				] });
+			}
 			let peak = 0; let off = 0;
 			for (const m of models) {
 				for (const k of ["input", "output", "cacheRead", "cacheWrite"]) {
@@ -108,6 +160,32 @@ import { DRAG_START_PX } from "../use-zoom-viewport.js";
 			if (groups !== null && groups.length > 1) return jsx(UsageTimeBarsGrouped, props);
 			const items = groups !== null && groups.length === 1 ? groups[0].hours : (Array.isArray(props.items) ? props.items : []);
 			return jsx(UsageTimeBarsFlat, { ...props, items });
+		}
+
+		/** 确定性高度档位（1..6），供 pending 时间柱骨架使用；不随机、不循环。 */
+		const USAGE_BAR_SKELETON_PATTERN = Object.freeze([2, 4, 1, 5, 3, 6, 2, 4, 1, 3, 5, 2, 4, 1, 6, 3, 2, 5, 1, 4, 2, 3, 1, 2]);
+		const USAGE_BAR_SKELETON_GROUPS = Object.freeze([0, 1, 2]);
+		const USAGE_BAR_SKELETON_HOURS = 24;
+		const USAGE_BAR_SKELETON_TICKS = Object.freeze([0, 1, 2, 3]);
+
+		/** pending 时间柱：约 3 个日期分组 × 24 根浅色确定性高度占位柱，
+		 *  每组有日标题短条、时间刻度与基线占位。纯视觉、aria-hidden；没有
+		 *  .dp_uvBarCol、title、数字、事件或指针处理，也绝不使用真实柱的
+		 *  选择/悬停样式。外层沿用 .dp_uvBars(.dp_uvBarsGrouped) 的舞台
+		 *  高度约束，因此骨架↔真实柱切换不改变网格行高。 */
+		export function UsageTimeBarsSkeleton() {
+			return jsx("div", {
+				className: "dp_uvBars dp_uvBarsGrouped dp_uvBarsSkeleton",
+				"aria-hidden": "true",
+				children: USAGE_BAR_SKELETON_GROUPS.map((g) => jsxs("div", { className: "dp_uvBarSkelGroup", children: [
+					jsx("span", { className: "dp_uvBarSkelDay" }),
+					jsx("div", { className: "dp_uvBarSkelHours", children: Array.from({ length: USAGE_BAR_SKELETON_HOURS }, (_, i) => {
+						const tier = USAGE_BAR_SKELETON_PATTERN[(i + g * 5) % USAGE_BAR_SKELETON_PATTERN.length];
+						return jsx("span", { className: "dp_uvBarSkelCol", children: jsx("span", { className: `dp_uvBarSkelBar dp_uvBarSkelH${tier}` }) }, `b${i}`);
+					}) }),
+					jsx("div", { className: "dp_uvBarSkelTicks", children: USAGE_BAR_SKELETON_TICKS.map((i) => jsx("span", { className: `dp_uvBarSkelTick dp_uvBarSkelTick${i + 1}` }, `t${i}`)) }),
+				] }, `g${g}`)),
+			});
 		}
 
 		/** 单日小时柱：每柱带自己的时间边界 `from`/`to`；给了 `onSelect` 时

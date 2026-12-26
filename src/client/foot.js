@@ -18,21 +18,50 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	 *  reader. The poll bypasses the cache: a cached read every minute would
 	 *  never refetch. `enabled: false` (the classic face) issues nothing and
 	 *  reads null — the default face carries no data-face traffic. Returns
-	 *  `{data, error}`: error is the last fetch failure's message (adopt and
-	 *  cache paths clear it), so a reader can tell "loading" from "failed"
-	 *  without its own fetch — the summary card reports errors this way. */
+	 *  `{data, error, refreshing}`: error is the last fetch failure's message
+	 *  (adopt and cache paths clear it), so a reader can tell "loading" from
+	 *  "failed" without its own fetch — the summary card reports errors this
+	 *  way; refreshing is true while a request this hook is watching for the
+	 *  window is in flight (pair it with existing data for a quiet refresh
+	 *  marker; it is false when disabled or served from cache). */
 	export function useFootWindow(from, to, enabled = true) {
 		const [data, setData] = useState(null);
 		const [error, setError] = useState(null);
+		/** A request this hook is watching for the current window is in flight.
+		 *  Consumers pair it with existing data: a quiet background refresh keeps
+		 *  the old value on screen (and may show a quiet marker), while the
+		 *  first read has no old value to mark. */
+		const [refreshing, setRefreshing] = useState(false);
 		const winKey = `${from}:${to}`;
 		useEffect(() => {
-			if (!enabled) return undefined;
+			if (!enabled) { setRefreshing(false); return undefined; }
 			let cancelled = false;
+			let pending = 0;
+			/** Count overlapping requests so the marker ends only after the last
+			 *  one settles; a cancelled effect (window switch/unmount) must not
+			 *  write state from a late reply. */
+			const begin = () => { if (cancelled) return; pending += 1; setRefreshing(true); };
+			const end = () => {
+				if (cancelled) return;
+				pending = Math.max(0, pending - 1);
+				if (pending === 0) setRefreshing(false);
+			};
+			const track = (promise) => {
+				begin();
+				promise.then(end, end);
+				return promise;
+			};
+			setRefreshing(false);
 			const adopt = () => { if (!cancelled && statsState.data !== null) { setData(statsState.data); setError(null); } };
 			const load = (bypassCache) => {
 				if (statsState.key === winKey) {
 					adopt();
-					if (bypassCache === true) loadStats(from, to, { quiet: true });
+					if (bypassCache === true) {
+						loadStats(from, to, { quiet: true });
+						// loadStats' quiet form returns nothing; the shared in-flight GET
+						// it joined (or started) is how this hook knows it settled.
+						track(fetchStatsPayload(from, to)).catch(() => { /* the store owns the error */ });
+					}
 					return;
 				}
 				if (bypassCache !== true) {
@@ -40,7 +69,7 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 					const cached = entry !== undefined && Date.now() - entry.at < PAYLOAD_CACHE_MS ? entry.payload : undefined;
 					if (cached !== undefined) { setData(cached); setError(null); return; }
 				}
-				fetchStatsPayload(from, to).then((body) => { if (!cancelled) { setData(body); setError(null); } }).catch((err) => { if (!cancelled) setError(String(err?.message ?? err)); });
+				track(fetchStatsPayload(from, to)).then((body) => { if (!cancelled) { setData(body); setError(null); } }).catch((err) => { if (!cancelled) setError(String(err?.message ?? err)); });
 			};
 			load(false);
 			const unsubscribeStats = subscribeStats(adopt);
@@ -56,7 +85,7 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 				document.removeEventListener("visibilitychange", poll);
 			};
 		}, [winKey, from, to, enabled]);
-		return enabled ? { data, error } : { data: null, error: null };
+		return enabled ? { data, error, refreshing } : { data: null, error: null, refreshing: false };
 	}
 
 	/** Shared percentage vocabulary for every quick-display face: the warn
@@ -124,8 +153,10 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	/** The tip's plain text rows, shared by the float AND the footer button's
 	 *  aria-label — one composition, so what a screen reader hears is exactly
 	 *  what sighted users hover (minus the suggestion, which is interactive).
-	 *  Pure: no hooks, safe to call during render for the label. */
-	export function footTipRows({ source, peak, todayTok, todaySplit, t }) {
+	 *  Pure: no hooks, safe to call during render for the label.
+	 *  `todayPending` (default false): no successful window read yet, so the
+	 *  today row says it is still being read instead of printing a fake 0. */
+	export function footTipRows({ source, peak, todayTok, todaySplit, t, todayPending = false }) {
 		const tipRows = [];
 		if (source?.kind === "official") {
 			tipRows.push(t("balanceTitle"));
@@ -154,9 +185,13 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 		} else {
 			tipRows.push(t("footNoSource"));
 		}
-		tipRows.push(fill(t("footToday"), { v: fmtTokens(todayTok) }));
-		if (todaySplit !== null && todaySplit !== undefined) {
-			tipRows.push(fill(t("footTodaySplit"), { i: fmtTokens(todaySplit.in), o: fmtTokens(todaySplit.out) }));
+		if (todayPending === true) {
+			tipRows.push(t("footTodayLoading"));
+		} else {
+			tipRows.push(fill(t("footToday"), { v: fmtTokens(todayTok) }));
+			if (todaySplit !== null && todaySplit !== undefined) {
+				tipRows.push(fill(t("footTodaySplit"), { i: fmtTokens(todaySplit.in), o: fmtTokens(todaySplit.out) }));
+			}
 		}
 		return tipRows;
 	}
@@ -165,8 +200,8 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	 *  tip rows as plain text. The float is hover-only material — without
 	 *  this a screen reader gets "open usage pulse" and never the balance or
 	 *  percentage the button is actually displaying. */
-	export function footAriaLabel({ source, peak, todayTok, todaySplit, t }) {
-		const tipRows = footTipRows({ source, peak, todayTok, todaySplit, t });
+	export function footAriaLabel({ source, peak, todayTok, todaySplit, t, todayPending = false }) {
+		const tipRows = footTipRows({ source, peak, todayTok, todaySplit, t, todayPending });
 		return `${t("openOverlay")} · ${tipRows.slice(0, 4).join(" · ")}`;
 	}
 
@@ -182,7 +217,7 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 	 *  keyboard-opened tip (`takeFocus`, focus-visible only) hands focus to
 	 *  the action row so 「不再提示」 is one Tab away instead of a walk
 	 *  across the whole document. */
-	export function FootTip({ source, peak, todayTok, todaySplit, hint, t, onPickSource, onDismissHint, takeFocus = false, leadWindow = null, alertWindow = null, onDismissAlert = null }) {
+	export function FootTip({ source, peak, todayTok, todaySplit, hint, t, onPickSource, onDismissHint, takeFocus = false, leadWindow = null, alertWindow = null, onDismissAlert = null, todayPending = false }) {
 		const tipNow = Date.now();
 		const lead = footValueText(source, leadWindow, t);
 		const leadPct = source?.kind === "quota" ? (leadWindow?.usedPct ?? null) : null;
@@ -223,8 +258,10 @@ import { quotaDurTight, quotaEntryName, quotaWindowLabel } from "./quota.js";
 		}
 		sections.push(jsx("div", { key: "sep", className: "dp_footTipSep" }));
 		sections.push(jsxs("div", { key: "today", className: "dp_footRows", children: [
-			footRow(t("footTodayLabel"), `${fmtTokens(todayTok)} tok`, "today", " dp_footTodayRow"),
-			todaySplit !== null && todaySplit !== undefined ? footRow(t("footSplitLabel"), `${fmtTokens(todaySplit.in)} / ${fmtTokens(todaySplit.out)}`, "split") : null,
+			todayPending === true
+				? jsx("div", { className: "dp_footRow dp_footTodayRow", children: jsx("span", { children: t("footTodayLoading") }) }, "todayPending")
+				: footRow(t("footTodayLabel"), `${fmtTokens(todayTok)} tok`, "today", " dp_footTodayRow"),
+			todayPending !== true && todaySplit !== null && todaySplit !== undefined ? footRow(t("footSplitLabel"), `${fmtTokens(todaySplit.in)} / ${fmtTokens(todaySplit.out)}`, "split") : null,
 		] }));
 		return jsxs("div", { className: "dp_footTip", children: [
 			jsxs("div", { className: "dp_footTipHead", children: [

@@ -8,11 +8,13 @@ import { loadPanels, loadSessionDetailSnapshot, loadViewSnapshot, saveSessionDet
 import { useArchivedSessionIds } from "./stores/sessions-bridge.js";
 import { quotaDur } from "./quota.js";
 import { Btn, PillBtn, Tag, relativeTimePrim } from "./adapter.js";
-import { useZoomViewport, DRAG_START_PX } from "./use-zoom-viewport.js";
+import { useZoomViewport, DRAG_START_PX, WHEEL_LOG } from "./use-zoom-viewport.js";
 import { PulseProgress } from "./pulse-progress.js";
-import { atlasCanvasSupported, resolveAtlasCurveColors, drawCurveAtlas } from "./usage/atlas-draw.js";
-import { atlasLanePlan, atlasLaneBand, atlasLaneHit, atlasLaneTurnAt, ATLAS_LANE_EMPTY } from "./usage/atlas-lanes.js";
-import { AUX_CALL_FEE, AUX_PRICE_AS, AUX_SHAPE, CURVE_IDLE_MIN_MS, MAX_SESSION_BREAKS, breaksSegments, curveClampWindow, curveGapMap, curveIdleSpans, curvePointerAction, curveSnapToTurns, curveZoomThreshold, fmtClockMs, fxRateOf, isOfficialProvider, keyMatchesFilter, modelFilterSet, modelKey, moneyCny, monthlySetOf, splitModelKey, usageFamilyOf } from "./../view.js";
+import { SkeletonLine } from "./loading.js";
+import { atlasCanvasSupported, resolveAtlasCurveColors, drawCurveAtlas, drawCurvePlaceholder, drawCurveSkeleton, CURVE_SKELETON_GRID_FRACTIONS, CURVE_SKELETON_TURN_BANDS, CURVE_SKELETON_REF_FRACTIONS } from "./usage/atlas-draw.js";
+import { atlasLanePlan, atlasLaneBand, atlasLaneHit, ATLAS_LANE_EMPTY } from "./usage/atlas-lanes.js";
+import { BREAK_DUP_PX, breakBoundariesOfTurns, snapBreakTime, isDuplicateBreakTime } from "./usage/break-snap.js";
+import { AUX_CALL_FEE, AUX_PRICE_AS, AUX_SHAPE, CURVE_IDLE_MIN_MS, MAX_SESSION_BREAKS, breaksSegments, curveClampWindow, curveGapMap, curveIdleSpans, curvePointerAction, fmtClockMs, fxRateOf, isOfficialProvider, keyMatchesFilter, modelFilterSet, modelKey, moneyCny, monthlySetOf, splitModelKey, usageFamilyOf } from "./../view.js";
 import { applyDisplay } from "../view.js";
 		//#region session detail — SessionDetail / SessionsPanel / focusProjectLabel
 
@@ -67,6 +69,16 @@ import { applyDisplay } from "../view.js";
 		const SELECT_MIN_PX = 8;
 		const BREAK_HIT_HALF_PX = 6;
 		const SNAP_PX = 8;
+		// pending→ready 时同一张 Canvas 上主折线的连续变形：约半秒、easeOutCubic。
+		const CURVE_MORPH_MS = 480;
+		const CURVE_MORPH_GUARD_MS = 760;
+		/** 变形动画偏好/能力检测（safe try；Node 测试环境返回 false）。 */
+		function curveMorphMotionAllowed() {
+			try {
+				if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+			} catch { /* ignore */ }
+			return typeof requestAnimationFrame === "function";
+		}
 		/** Controlled-window equality at commit granularity (rounded ms). */
 		const sameWindow = (a, b) => {
 			const aNull = a === null || a === undefined;
@@ -87,8 +99,13 @@ import { applyDisplay } from "../view.js";
 		 * with the last one is swallowed, an external `zoom` change (a turn
 		 * click, a reset) animates the view to it.
 		 */
-		function CurveCanvas({ events, turns, breaks, idleSpans = [], zoom, onZoomCommit = null, onBreakAdd = null, onBreakRemove = null, onTurnDrill = null, breakArmed = false, onBreakArmToggle = null, highlightTurn = null, hideIdle = true, minT, maxT, fullSpan, t, laneMode = false, breakDragBridge = null, wheelBridge = null }) {
+		function CurveCanvas({ events, turns, breaks, idleSpans = [], zoom, onZoomCommit = null, onBreakAdd = null, onBreakRemove = null, onTurnDrill = null, breakArmed = false, onBreakArmToggle = null, highlightTurn = null, hideIdle = true, minT, maxT, fullSpan, t, laneMode = false, breakDragBridge = null, wheelBridge = null, pending = false, sessionId = null }) {
 			const svgRef = useRef(null);
+			// 数据未到（家族子代理明细 pending）时在同一 surface 上画完整的
+			// 图表骨架（网格/回合带占位/刻度）加一条占位对角线。true 时
+			// 不使用任何真实数据派生层（回合带/断点/悬停/选区/锚点），也不
+			// 接受滚轮、拖选、下钻、落断点等交互；surface 节点保持不变。
+			const surfacePending = pending === true;
 			const [breakDragPreview, setBreakDragPreview] = useState(null);
 			const dragTargetRef = useRef(null);
 			// Canvas 密图层：失败时立即可回退旧 SVG（curveCanvasBroken），不让
@@ -98,6 +115,54 @@ import { applyDisplay } from "../view.js";
 			const curveColorsRef = useRef(null);
 			const curveThemeRef = useRef(null);
 			const canCanvas = atlasCanvasSupported() && curveCanvasBroken === false;
+			// 主折线 morph 进度（0..1）：ref 让首帧在 render 阶段就能落到 0，
+			// 不依赖 effect commit 后才归零，避免「先闪一帧满折线再跳回对角线」。
+			const curveMorphRef = useRef(1);
+			const curveMorphActiveRef = useRef(false);
+			const curveMorphRequestRef = useRef(null);
+			const curveMorphTokenRef = useRef(0);
+			const curveMorphRafRef = useRef(0);
+			const curveMorphTimerRef = useRef(null);
+			const prevSurfacePendingRef = useRef(surfacePending);
+			const prevCanCanvasRef = useRef(canCanvas);
+			const prevMorphSessionRef = useRef(sessionId);
+			const stopCurveMorphPlayback = () => {
+				const rafId = curveMorphRafRef.current;
+				curveMorphRafRef.current = 0;
+				if (rafId !== 0 && typeof cancelAnimationFrame === "function") { try { cancelAnimationFrame(rafId); } catch { /* stub */ } }
+				const timer = curveMorphTimerRef.current;
+				curveMorphTimerRef.current = null;
+				if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+				curveMorphActiveRef.current = false;
+			};
+			const resetCurveMorph = () => {
+				stopCurveMorphPlayback();
+				curveMorphTokenRef.current += 1;
+				curveMorphRequestRef.current = null;
+				curveMorphRef.current = 1;
+			};
+			// Render 阶段侦测状态切换（StrictMode 重复调用也幂等）：重新进入
+			// pending / 换会话 / Canvas 回退 SVG 时立刻取消并回骨架；只有
+			// pending→ready 且真实 Canvas 可动画时才在真实数据首帧从 0 开始。
+			const prevSurfacePending = prevSurfacePendingRef.current;
+			const prevCanCanvas = prevCanCanvasRef.current;
+			const prevMorphSession = prevMorphSessionRef.current;
+			if (prevMorphSession !== sessionId || (prevCanCanvas && !canCanvas)) {
+				resetCurveMorph();
+			} else if (surfacePending) {
+				if (!prevSurfacePending || curveMorphRef.current !== 1 || curveMorphActiveRef.current || curveMorphRequestRef.current !== null) resetCurveMorph();
+			} else if (prevSurfacePending) {
+				resetCurveMorph();
+				if (canCanvas && curveMorphMotionAllowed()) {
+					curveMorphTokenRef.current += 1;
+					curveMorphRequestRef.current = curveMorphTokenRef.current;
+					curveMorphRef.current = 0;
+					curveMorphActiveRef.current = true;
+				}
+			}
+			prevSurfacePendingRef.current = surfacePending;
+			prevCanCanvasRef.current = canCanvas;
+			prevMorphSessionRef.current = sessionId;
 			const anchorRef = useRef(null);
 			const anchorTimerRef = useRef(null);
 			const lastCommitRef = useRef(zoom === undefined ? null : zoom);
@@ -114,16 +179,29 @@ import { applyDisplay } from "../view.js";
 			const [dwellHits, setDwellHits] = useState([]);
 			const dwellTimerRef = useRef(null);
 			const dwellIdxRef = useRef(null);
+			// 断点落点的短提示（重复/上限）：约 1.8s 自动消失，下一次有效
+			// 落点/拖入也重置。role=status 可读，不占额外布局行。
+			const [breakNotice, setBreakNotice] = useState(null);
+			const breakNoticeTimerRef = useRef(null);
+			const showBreakNotice = (key) => {
+				setBreakNotice(key);
+				if (breakNoticeTimerRef.current !== null) clearTimeout(breakNoticeTimerRef.current);
+				breakNoticeTimerRef.current = setTimeout(() => { breakNoticeTimerRef.current = null; setBreakNotice(null); }, 1800);
+			};
+			const clearBreakNotice = () => {
+				if (breakNoticeTimerRef.current !== null) { clearTimeout(breakNoticeTimerRef.current); breakNoticeTimerRef.current = null; }
+				setBreakNotice((prev) => (prev === null ? prev : null));
+			};
 			// 「不显示闲置」开关由 SessionDetail 的头部控件区持有；这里只读值。
 			// 隐藏时把「未激活」时段映射为 0 宽（不是旧的空档压缩带）。
-			const idleMap = useMemo(() => (hideIdle && idleSpans.length > 0 ? curveGapMap(minT, maxT, idleSpans, 0) : null), [hideIdle, idleSpans, minT, maxT]);
+			const idleMap = useMemo(() => (!surfacePending && hideIdle && idleSpans.length > 0 ? curveGapMap(minT, maxT, idleSpans, 0) : null), [surfacePending, hideIdle, idleSpans, minT, maxT]);
 			const idleMapRef = useRef(idleMap);
 			idleMapRef.current = idleMap;
 			// Latest-ref mirror: handlers bound once must call THIS render's
 			// callbacks (the parent's onZoomChange closes over its drill state)
 			// and this render's turns.
 			const cbRef = useRef({});
-			cbRef.current = { onZoomCommit, onBreakAdd, onBreakRemove, onTurnDrill, turns, breakArmed, breakArmToggle: onBreakArmToggle };
+			cbRef.current = { onZoomCommit, onBreakAdd, onBreakRemove, onTurnDrill, turns, breaks, breakArmed, breakArmToggle: onBreakArmToggle };
 			const { cum, fullYMax } = useMemo(() => {
 				let sum = 0;
 				const pts = (Array.isArray(events) ? events : []).map((e) => {
@@ -137,6 +215,7 @@ import { applyDisplay } from "../view.js";
 			 *  (and through it the drill threshold) hears exactly once per
 			 *  gesture, not once per wheel event. */
 			function settleZoom(_committedWin, meta = null) {
+				if (surfacePending || curveMorphActiveRef.current) return;
 				// A zoom that came from the parent's controlled prop is a focus/sync
 				// animation, not a user gesture. Do not normalize its full-cover
 				// landing to `null` and do not commit: the parent keeps the raw
@@ -152,7 +231,6 @@ import { applyDisplay } from "../view.js";
 					cause: "user",
 					win: { from: Math.round(win.from), to: Math.round(win.to) },
 				});
-				if (next !== null) maybeFocusHoveredLane(next);
 			}
 			/** 指针锚点缩放（gap 压缩坐标里的纯数学）：锚点（指针下的显示位
 			 *  置）不动，先在 U 空间收/放，再映射回真实时间窗。缩放起点的
@@ -194,6 +272,25 @@ import { applyDisplay } from "../view.js";
 				// identity when the list is already empty.
 				setDwellHits((prev) => (prev.length === 0 ? prev : []));
 			};
+			// 进入 pending：清掉上一份数据留下的悬停/停留卡/手势瞬态，避免
+			// 就绪动画首帧把旧 hover/dwell 带回来；pending 期间派生层仍为空。
+			useEffect(() => {
+				if (!surfacePending) return;
+				lastPointerRef.current = null;
+				gestureRef.current = null;
+				setGesture(null);
+				setHoverTurn(null);
+				setHoverBreak(null);
+				setBreakDragPreview(null);
+				clearBreakNotice();
+				hideDwell();
+			}, [surfacePending]);
+			// 解除 armed：清掉 armed 悬停的落点预览引导线（拖动预览有自己的
+			// 生命周期，armed=false 时它也不应残留）。
+			useEffect(() => {
+				if (breakArmed) return;
+				setBreakDragPreview((prev) => (prev === null ? prev : null));
+			}, [breakArmed]);
 			/** A faint vertical line at the wheel anchor proves where the zoom
 			 *  originates; it fades shortly after the last wheel event. */
 			function markAnchor(t) {
@@ -208,20 +305,27 @@ import { applyDisplay } from "../view.js";
 			// 追踪模型（共享引擎）：wheel/选区只更新「目标视窗」（同一锚点语
 			// 义下连续滚动不重启动画），显示值由一条 rAF 循环追目标——滚轮不
 			// 涩；settle 只在落定点提交一次。
+			// 占位期 minT/maxT 是虚拟域 [0,1]：此时不套用真实 zoom（空数据下
+			// 真实时间窗没有意义）。turnId 随占位状态切换，数据到达时
+			// useZoomViewport 在 render 阶段就落到真实视窗（有受控 zoom 时
+			// 直接落到该窗口），第一帧不会按虚拟域错画或先闪空。
+			const zoomWin = surfacePending || zoom === null || zoom === undefined
+				? null
+				: curveClampWindow(zoom.from, zoom.to, minT, maxT, MIN_ZOOM_MS);
+			const viewportFullWin = zoomWin ?? { from: minT, to: maxT };
 			const zoomApi = useZoomViewport({
-				fullWin: { from: minT, to: maxT },
-				initialWin: zoom === null || zoom === undefined
-					? { from: minT, to: maxT }
-					: curveClampWindow(zoom.from, zoom.to, minT, maxT, MIN_ZOOM_MS),
+				fullWin: viewportFullWin,
+				initialWin: viewportFullWin,
 				clamp: (f, t2) => curveClampWindow(f, t2, minT, maxT, MIN_ZOOM_MS),
 				anchorZoom: curveAnchorZoom,
 				onSettle: settleZoom,
+				turnId: surfacePending ? "pending" : "ready",
 			});
 			const { view, viewRef, targetRef, animateTo } = zoomApi;
 			// 固定绘图区内的多泳道 LOD：只让重叠的回合带在 0→1 的权重里
 			// 从满高分到各自行，不改变画布尺寸、外层卡片或任何文档流布局。
 			// 无 Canvas（含 Node 冒烟）时直接画最终分道结果，保留 SVG 回退。
-			const lanePlan = laneMode === true ? atlasLanePlan(turns, view, { idleMap, minT, maxT }) : ATLAS_LANE_EMPTY;
+			const lanePlan = laneMode === true && !surfacePending ? atlasLanePlan(turns, view, { idleMap, minT, maxT }) : ATLAS_LANE_EMPTY;
 			const laneTarget = lanePlan.active === true ? 1 : 0;
 			const lastLanePlanRef = useRef(ATLAS_LANE_EMPTY);
 			if (lanePlan.active === true) lastLanePlanRef.current = lanePlan;
@@ -260,7 +364,7 @@ import { applyDisplay } from "../view.js";
 					try { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame); } catch { /* stub */ }
 				};
 			}, [laneTarget, canCanvas]);
-			const stickyLanePlan = laneMode === true ? (lanePlan.active === true ? lanePlan : lastLanePlanRef.current) : ATLAS_LANE_EMPTY;
+			const stickyLanePlan = laneMode === true && !surfacePending ? (lanePlan.active === true ? lanePlan : lastLanePlanRef.current) : ATLAS_LANE_EMPTY;
 			const laneMixShown = canCanvas ? laneMix : laneTarget;
 			// External viewport change (turn click, reset, session swap): chase
 			// it with the same easing. Own commits round-trip through here and
@@ -276,6 +380,7 @@ import { applyDisplay } from "../view.js";
 			useEffect(() => () => {
 				if (anchorTimerRef.current !== null) clearTimeout(anchorTimerRef.current);
 				if (dwellTimerRef.current !== null) clearTimeout(dwellTimerRef.current);
+				if (breakNoticeTimerRef.current !== null) clearTimeout(breakNoticeTimerRef.current);
 			}, []);
 			// 视窗一变：悬停带按记录的指针位置重新命中（不亮旧块），摘要卡
 			// 立即收起（缩放中不挂卡）。
@@ -291,18 +396,27 @@ import { applyDisplay } from "../view.js";
 				const reg = wheelBridge?.register;
 				if (typeof reg === "function") {
 					return reg.call(wheelBridge, "overview", (e) => {
+						if (surfacePending || curveMorphActiveRef.current) return;
 						const rect = svgRef.current?.getBoundingClientRect?.();
 						if (rect) zoomApi.wheelAt(e, rect);
 					});
 				}
+				if (surfacePending) return undefined;
 				const el = svgRef.current;
 				if (!el) return undefined;
 				// 目标视窗为锚定基准：连续滚动只改目标（锚点在鼠标下不动），
 				// 显示值由 chase 循环追，绝不每事件重启。delta 归一与增益在
 				// 引擎的 bindWheel 里，gap 压缩锚点数学在本组件的
 				// curveAnchorZoom 里（经引擎 latest-ref 读取）。
-				return zoomApi.bindWheel(el);
-			}, [minT, maxT, fullSpan, wheelBridge, wheelRevision]);
+				// morph 动画期间同样锁住滚轮（不能只依赖 wheelBridge.register
+				// 那条路径）；结束后 active ref 归 false，同一监听原位恢复。
+				const onWheel = (e) => {
+					if (surfacePending || curveMorphActiveRef.current) return;
+					zoomApi.wheelAt(e, el.getBoundingClientRect());
+				};
+				el.addEventListener("wheel", onWheel, { passive: false });
+				return () => el.removeEventListener("wheel", onWheel);
+			}, [minT, maxT, fullSpan, wheelBridge, wheelRevision, surfacePending]);
 			// Esc aborts an armed selection, and disarms the break arm.
 			useEffect(() => {
 				const onKey = (e) => {
@@ -332,28 +446,63 @@ import { applyDisplay } from "../view.js";
 				if (probe === null) return minT;
 				return tOfU(uFrom + probe.ratio * uSpan);
 			};
-			// Drag-from-button placement: the plot is the drop target; only a
-			// valid pointer over the curve surface previews/commits a time.
-			const dragProbe = (clientX, clientY) => {
+			// Drag-from-button placement AND armed hover/click placement share
+			// one target computation: the same screen mapping as the drawing
+			// (x()/idleMap), visible turn boundaries only, 8px snap, same-lane
+			// restriction when lanes are separated and the pointer is inside a
+			// row. Returns {time, snapped} or null off-surface.
+			const laneRowAt = (clientY) => {
+				if (stickyLanePlan.active !== true || !(laneMixShown > 0)) return null;
+				const rect = svgRef.current?.getBoundingClientRect?.();
+				if (!rect || !(rect.height > 0) || !Number.isFinite(clientY)) return null;
+				const yN = (clientY - rect.top) / rect.height;
+				if (yN < 0 || yN >= 1) return null;
+				return Math.min(stickyLanePlan.lanes.length - 1, Math.floor(yN * stickyLanePlan.lanes.length));
+			};
+			const breakTargetAt = (clientX, clientY) => {
+				if (surfacePending || curveMorphActiveRef.current) return null;
 				const rect = svgRef.current?.getBoundingClientRect?.();
 				if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
 				if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
-				const span = Math.max(1, viewRef.current.to - viewRef.current.from);
-				return curveSnapToTurns(tAt(clientX), turns, span, rect.width, SNAP_PX);
+				const win = viewRef.current;
+				const projectX = (tt) => rect.left + (x(tt) / W) * rect.width;
+				return snapBreakTime({
+					pointerT: tAt(clientX),
+					boundaries: breakBoundariesOfTurns(turns, win.from, win.to),
+					projectX, pointerX: clientX, snapPx: SNAP_PX,
+					rowOf: (i) => (Array.isArray(stickyLanePlan.rows) ? stickyLanePlan.rows[i] : -1),
+					pointerRow: laneRowAt(clientY),
+				});
+			};
+			/** Screen-space projection shared by the duplicate check (same
+			 *  mapping as the drawn break lines). */
+			const screenXOf = (tt) => {
+				const rect = svgRef.current?.getBoundingClientRect?.();
+				if (!rect || !(rect.width > 0)) return null;
+				return rect.left + (x(tt) / W) * rect.width;
+			};
+			/** One commit path for drag-drop and armed click: near-duplicate
+			 *  and ceiling are rejected with a visible short notice, never
+			 *  silently; success disarms. Never removes an existing break. */
+			const commitBreakTarget = (target) => {
+				if (target === null || target === undefined) return false;
+				const list = Array.isArray(cbRef.current.breaks) ? cbRef.current.breaks : [];
+				if (list.length >= MAX_SESSION_BREAKS) { showBreakNotice("sessionBreakLimit"); return false; }
+				if (isDuplicateBreakTime(target.time, list, screenXOf, BREAK_DUP_PX)) { showBreakNotice("sessionBreakDup"); return false; }
+				if (typeof cbRef.current.onBreakAdd === "function") cbRef.current.onBreakAdd(target.time);
+				if (typeof cbRef.current.breakArmToggle === "function") cbRef.current.breakArmToggle(false);
+				return true;
 			};
 			dragTargetRef.current = {
 				previewAt(clientX, clientY) {
-					const time = dragProbe(clientX, clientY);
-					setBreakDragPreview(time);
-					return time;
+					const target = breakTargetAt(clientX, clientY);
+					setBreakDragPreview(target);
+					return target;
 				},
 				dropAt(clientX, clientY) {
-					const time = dragProbe(clientX, clientY);
+					const target = breakTargetAt(clientX, clientY);
 					setBreakDragPreview(null);
-					if (time === null) return false;
-					if (typeof cbRef.current.onBreakAdd === "function") cbRef.current.onBreakAdd(time);
-					if (typeof cbRef.current.breakArmToggle === "function") cbRef.current.breakArmToggle(false);
-					return true;
+					return commitBreakTarget(target);
 				},
 				cancelPreview() { setBreakDragPreview(null); },
 			};
@@ -371,6 +520,7 @@ import { applyDisplay } from "../view.js";
 			/** The widened invisible hot zone around each break line (click to
 			 *  remove) — screen-space distance to the mapped line position. */
 			const breakAt = (clientX) => {
+				if (surfacePending || curveMorphActiveRef.current) return null;
 				const probe = pointerProbe(clientX);
 				if (probe === null) return null;
 				for (const b of breaks) {
@@ -384,6 +534,7 @@ import { applyDisplay } from "../view.js";
 			 *  ALL hits so a stacked hover can list them; once lanes have
 			 *  separated, the pointer's lane row narrows this to its own turn. */
 			const turnHitsAt = (clientX, clientY) => {
+				if (surfacePending || curveMorphActiveRef.current) return [];
 				const at = tAt(clientX);
 				const list = cbRef.current.turns ?? [];
 				let yUnit = null;
@@ -401,6 +552,7 @@ import { applyDisplay } from "../view.js";
 				return hits;
 			};
 			const beginGesture = (e) => {
+				if (surfacePending || curveMorphActiveRef.current) return;
 				if (e.pointerType === "mouse" && e.button !== 0) return;
 				const probe = pointerProbe(e.clientX);
 				if (probe === null) return;
@@ -418,6 +570,7 @@ import { applyDisplay } from "../view.js";
 				setGesture(gestureRef.current);
 			};
 			const moveGesture = (e) => {
+				if (surfacePending || curveMorphActiveRef.current) return;
 				const g = gestureRef.current;
 				if (g === null) return;
 				const rect = svgRef.current?.getBoundingClientRect();
@@ -449,30 +602,65 @@ import { applyDisplay } from "../view.js";
 				};
 			};
 			const bandRect = (i) => bandRectFor(i, view, stickyLanePlan, laneMixShown);
-			/** 泳道里的焦点延续：指针已经落在某一条具体回合带内时，继续
-			 *  滚轮放大到与点选相同的判定阈值，就在落定这一刻走同一个
-			 *  onTurnDrill。只用最终视窗与指针位置重新命中，绝不挑「重叠
-			 *  最多」的回合；没有唯一命中（如行间缝）就不触发。 */
-			function maybeFocusHoveredLane(next) {
-				if (laneMode !== true || typeof cbRef.current.onTurnDrill !== "function") return;
-				const ptr = lastPointerRef.current;
+			/** 多命中点击的「先分泳道」聚焦：不另造交叠窗公式——从当前 zoom
+			 *  目标出发，反复走滚轮同一套指针锚定缩放（同一 curveAnchorZoom
+			 *  / 同一压缩坐标 / 同一 min zoom，每步一档滚轮因子），每步用与
+			 *  绘制/命中相同的 atlasLanePlan 检查「泳道已分开且每个命中回
+			 *  合各占不同的行」，在第一个满足的候选窗停下并 animateTo("user")，让
+			 *  正常 settle 经 onZoomCommit 通知父级。到最小缩放仍不满足则
+			 *  返回 false，调用方退回候选卡。绝不触发 onTurnDrill。 */
+			const LANE_FOCUS_MAX_STEPS = 48;
+			function focusLanesForHits(hits, clientX) {
 				const rect = svgRef.current?.getBoundingClientRect?.();
-				if (ptr === null || ptr === undefined || !Number.isFinite(ptr.x) || !Number.isFinite(ptr.y)) return;
-				if (rect === null || rect === undefined || !(rect.width > 0) || !(rect.height > 0)) return;
+				if (!rect || !(rect.width > 0)) return false;
 				const turnsNow = cbRef.current.turns ?? [];
-				const planNow = atlasLanePlan(turnsNow, next, { idleMap, minT, maxT });
-				if (planNow.active !== true) return;
-				const candidate = atlasLaneTurnAt(turnsNow, next, planNow, {
-					ratio: (ptr.x - rect.left) / rect.width,
-					y: (ptr.y - rect.top) / rect.height,
-				}, { idleMap, minT, maxT });
-				if (candidate === null) return;
-				const tr = turnsNow[candidate];
-				if (tr === undefined || tr === null || !Number.isFinite(tr.end) || !(tr.end > tr.start)) return;
-				if (curveZoomThreshold(Math.max(1, next.to - next.from), Math.max(1, tr.end - tr.start), false) !== "enter") return;
-				cbRef.current.onTurnDrill(candidate, bandRectFor(candidate, next, planNow, 1));
+				const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+				const factor = Math.exp(-WHEEL_LOG * 100);
+				// 「分开」的判定：每个命中各自占据不同且有效的泳道行——同一条
+				// 泳道内的多重命中（如同一会话内部异常重叠）不算分开。
+				const distinctRows = (win) => {
+					const plan = atlasLanePlan(turnsNow, win, { idleMap, minT, maxT });
+					if (plan.active !== true || !Array.isArray(plan.rows)) return false;
+					const rows = hits.map((h) => plan.rows[h]);
+					if (rows.some((r) => !(r >= 0))) return false;
+					return new Set(rows).size === rows.length;
+				};
+				let cur = { ...zoomApi.targetRef.current };
+				// 当前窗已经各占一行：没有可聚焦的目标，绝不静默吞掉这次多命中
+				// 点击——返回 false 让调用方弹候选卡逐项选择。
+				if (distinctRows(cur)) return false;
+				for (let step = 1; step <= LANE_FOCUS_MAX_STEPS; step += 1) {
+					const next = curveAnchorZoom(cur.from, cur.to, ratio, factor);
+					if (next.from === cur.from && next.to === cur.to) return false; // 已到最小缩放
+					cur = next;
+					if (distinctRows(cur)) {
+						hideDwell();
+						zoomApi.animateTo(cur, "user");
+						return true;
+					}
+				}
+				return false;
 			}
+			/** armed 单击/拖入落点：以松开时的指针坐标为准（不是 pointerdown
+			 *  的 t1），与悬停预览同一套吸附计算；重复/上限在 commitBreakTarget
+			 *  里给短提示且不删已有断点。 */
+			const placeArmedBreak = (e) => {
+				const target = breakTargetAt(e.clientX, e.clientY);
+				setBreakDragPreview(null);
+				commitBreakTarget(target);
+			};
+			/** 多命中且无法分道时的候选卡：复用悬停摘要卡的叠放列表 UI，但
+			 *  跳过 300ms dwell——直接落卡。同步 dwellIdxRef（与 scheduleDwell
+			 *  的 key 规则一致）避免下一次 pointermove 立即重置；记录指针
+			 *  位置让多列卡按命中时刻定位。 */
+			const openMultiHitCandidates = (hits, clientX, clientY) => {
+				if (dwellTimerRef.current !== null) { clearTimeout(dwellTimerRef.current); dwellTimerRef.current = null; }
+				lastPointerRef.current = { x: clientX, y: clientY };
+				dwellIdxRef.current = hits.join(",");
+				setDwellHits(hits);
+			};
 			const endGesture = (e) => {
+				if (surfacePending || curveMorphActiveRef.current) { gestureRef.current = null; setGesture(null); return; }
 				const g = gestureRef.current;
 				if (g === null) return;
 				gestureRef.current = null;
@@ -485,25 +673,34 @@ import { applyDisplay } from "../view.js";
 					minDragPx: DRAG_START_PX, minSelectPx: SELECT_MIN_PX, minSpanMs: MIN_ZOOM_MS,
 				});
 				if (action === "removeBreak") {
-					// 断点红线/热区单击永远是最高优先级。
-					if (typeof cbRef.current.onBreakRemove === "function") cbRef.current.onBreakRemove(g.breakHit);
+					// 未 armed：断点红线/热区单击删除，优先级最高。armed 时热区
+					// 单击不再误删——走同一次落点流程，重复会得到提示。
+					if (cbRef.current.breakArmed === true) {
+						placeArmedBreak(e);
+					} else if (typeof cbRef.current.onBreakRemove === "function") cbRef.current.onBreakRemove(g.breakHit);
 				} else if (action === "zoomSelection") {
 					// The band zooms by its exact times — no turn snapping here.
 					animateTo(curveClampWindow(Math.min(g.t1, g.t2), Math.max(g.t1, g.t2), minT, maxT, MIN_ZOOM_MS));
 				} else if (action === "placeBreak") {
 					if (cbRef.current.breakArmed === true) {
-						// 两段式打断点：armed 后这一次单击才真正落点（弱吸附回合
-						// 起点），落完自动解除。没 armed 的单击不再落断点。
-						const snapped = curveSnapToTurns(g.t1, cbRef.current.turns ?? [], Math.max(1, viewRef.current.to - viewRef.current.from), width, SNAP_PX);
-						if (typeof cbRef.current.onBreakAdd === "function") cbRef.current.onBreakAdd(snapped);
-						if (typeof cbRef.current.breakArmToggle === "function") cbRef.current.breakArmToggle(false);
+						// armed 的点击只落点（含重复/上限提示），绝不触发泳道
+						// 聚焦或候选卡；落点以松开时坐标为准。
+						placeArmedBreak(e);
 					} else {
-						// 新模式：回合带内单击 → 下钻该回合（带原格矩形做 FLIP）；
-						// 带外空白单击什么都不做。
+						// 回合带内单击 → 下钻该回合（带原格矩形做 FLIP）；带外
+						// 空白单击什么都不做。多命中不再另算交叠窗：与滚轮同一
+						// 套指针锚定缩放逐步向内聚焦，到「泳道分开且每个命中都
+						// 有行」的第一个窗停下；分不出则弹已有的悬停候选卡逐项
+						// 选择。要进某回合的 Step 只能再点具体那条泳道带。
 						const hits = turnHitsAt(e.clientX, e.clientY);
-						const band = hits.length > 0 ? hits[0] : null;
-						if (band !== null && typeof cbRef.current.onTurnDrill === "function") {
-							cbRef.current.onTurnDrill(band, bandRect(band));
+						if (hits.length > 1) {
+							const focused = laneMode === true && focusLanesForHits(hits, e.clientX);
+							if (focused !== true) openMultiHitCandidates(hits, e.clientX, e.clientY);
+						} else {
+							const band = hits.length > 0 ? hits[0] : null;
+							if (band !== null && typeof cbRef.current.onTurnDrill === "function") {
+								cbRef.current.onTurnDrill(band, bandRect(band));
+							}
 						}
 					}
 				}
@@ -532,11 +729,16 @@ import { applyDisplay } from "../view.js";
 			const vMaxY = isFull ? fullYMax : Math.max(...ys);
 			const vRangeY = Math.max(1, vMaxY - vMinY);
 			const y = (v) => H - ((v - vMinY) / vRangeY) * H;
-			// SVG 回退路径才需要拼 points 字符串；Canvas 路径在绘制函数里
-			// 直接按视窗画可见点。
-			const points = canCanvas ? "" : [{ t: view.from, y: startY }, ...visible, { t: view.to, y: lastY }]
-				.map((p) => `${x(p.t).toFixed(2)},${y(p.y).toFixed(2)}`)
-				.join(" ");
+			// 占位期：同一条 polyline 先画左下→右上的直线（1px 内缩避免描边
+			// 裁切），其下是同一 <svg> 内的图表骨架组；数据到达后骨架组移除、
+			// 同一 key 的节点直接换成真实 points。SVG 回退不做 rAF 变形（立即
+			// 到真实折线，Node 测试环境不会卡在占位）；真实 Canvas 的连续变形
+			// 由 drawCurveAtlas 的 curveMorph 参数逐帧完成。
+			const points = surfacePending
+				? `0,${H - 1} ${W},${1}`
+				: (canCanvas ? "" : [{ t: view.from, y: startY }, ...visible, { t: view.to, y: lastY }]
+					.map((p) => `${x(p.t).toFixed(2)},${y(p.y).toFixed(2)}`)
+					.join(" "));
 			const turnTokenTotal = (tr) => (Array.isArray(events) ? events : []).reduce(
 				(sum, e) => (e.t >= tr.start && e.t < tr.end ? sum + (e.i || 0) + (e.o || 0) + (e.cr || 0) + (e.cw || 0) : sum),
 				0,
@@ -561,7 +763,13 @@ import { applyDisplay } from "../view.js";
 			};
 			// 悬停带 dwell ~300ms 的自绘摘要卡（整带命中 + 停留即出）；含
 			// 子代理叠放时列出指针下全部回合，每项可点直接下钻对应那一回合。
-			const dwellEntries = dwellHits.map((i) => ({ i, entryInfo: turnInfoOf(i) })).filter((entry) => entry.entryInfo !== null);
+			// 占位期隐藏所有真实数据派生层；Canvas/SVG 只保留骨架 + 占位线。
+			const shownHoverTurn = surfacePending ? null : hoverTurn;
+			const shownHoverBreak = surfacePending ? null : hoverBreak;
+			const shownGesture = surfacePending ? null : gesture;
+			const shownTurns = surfacePending ? [] : turns;
+			const shownBreaks = surfacePending ? [] : breaks;
+			const dwellEntries = surfacePending ? [] : dwellHits.map((i) => ({ i, entryInfo: turnInfoOf(i) })).filter((entry) => entry.entryInfo !== null);
 			const dwellInfo = dwellEntries.length > 0 ? dwellEntries[0].entryInfo : null;
 			const dwellLeft = dwellInfo === null ? "50%"
 				: (dwellEntries.length > 1 && lastPointerRef.current !== null ? pctAt(tAt(lastPointerRef.current.x)) : dwellInfo.left);
@@ -570,18 +778,19 @@ import { applyDisplay } from "../view.js";
 				cbRef.current.onTurnDrill(i, bandRect(i));
 				hideDwell();
 			};
-			const selFrom = gesture !== null && gesture.mode === "select" ? Math.min(gesture.t1, gesture.t2 ?? gesture.t1) : null;
-			const selTo = gesture !== null && gesture.mode === "select" ? Math.max(gesture.t1, gesture.t2 ?? gesture.t1) : null;
-			const anchor = anchorRef.current;
+			const selFrom = shownGesture !== null && shownGesture.mode === "select" ? Math.min(shownGesture.t1, shownGesture.t2 ?? shownGesture.t1) : null;
+			const selTo = shownGesture !== null && shownGesture.mode === "select" ? Math.max(shownGesture.t1, shownGesture.t2 ?? shownGesture.t1) : null;
+			const anchor = surfacePending ? null : anchorRef.current;
 			const laneBandAt = (index) => atlasLaneBand(stickyLanePlan, index, canCanvas ? laneMixShown : laneTarget, H);
-			const hoverBandRect = hoverTurn !== null && turns[hoverTurn] !== undefined ? {
-				x: x(turns[hoverTurn].start),
-				width: Math.max(0, x(turns[hoverTurn].end ?? turns[hoverTurn].start) - x(turns[hoverTurn].start)),
-				top: laneBandAt(hoverTurn).top,
-				bottom: laneBandAt(hoverTurn).bottom,
+			const hoverBandRect = shownHoverTurn !== null && shownTurns[shownHoverTurn] !== undefined ? {
+				x: x(shownTurns[shownHoverTurn].start),
+				width: Math.max(0, x(shownTurns[shownHoverTurn].end ?? shownTurns[shownHoverTurn].start) - x(shownTurns[shownHoverTurn].start)),
+				top: laneBandAt(shownHoverTurn).top,
+				bottom: laneBandAt(shownHoverTurn).bottom,
 			} : null;
-			const surfaceClassName = `dp_turnSvg${hoverBreak !== null && gesture === null ? " dp_curveBreakHot" : ""}${hoverTurn !== null && breakArmed === false && gesture === null && typeof cbRef.current.onTurnDrill === "function" ? " dp_curveBandHot" : ""}`;
+			const surfaceClassName = `dp_turnSvg${shownHoverBreak !== null && shownGesture === null ? " dp_curveBreakHot" : ""}${shownHoverTurn !== null && breakArmed === false && shownGesture === null && typeof cbRef.current.onTurnDrill === "function" ? " dp_curveBandHot" : ""}`;
 			const onCurvePointerMove = (e) => {
+				if (surfacePending || curveMorphActiveRef.current) return;
 				if (gestureRef.current !== null) moveGesture(e);
 				else {
 					lastPointerRef.current = { x: e.clientX, y: e.clientY };
@@ -589,8 +798,58 @@ import { applyDisplay } from "../view.js";
 					setHoverTurn(hits.length > 0 ? hits[0] : null);
 					setHoverBreak(breakAt(e.clientX));
 					scheduleDwell(hits);
+					// armed 悬停：与拖入同一套落点计算与同一条引导线（含吸附
+					// 态标记），预览即所见即所落。
+					if (cbRef.current.breakArmed === true) setBreakDragPreview(breakTargetAt(e.clientX, e.clientY));
+					else setBreakDragPreview((prev) => (prev === null ? prev : null));
 				}
 			};
+			// pending→ready 的可见变形只走真实 Canvas：render 阶段已经把进度
+			// 归零（见上），这里用 rAF + performance.now() 在约 480ms 内
+			// easeOutCubic 到 1，每帧触发同一 Canvas 重绘（不是第二张表面）。
+			// 取消：重新 pending / 换会话 / Canvas 回退 / 卸载时 cleanup 取消
+			// rAF 与兜底 timer，并失效 token；桩 rAF 不执行时有兜底 timer 直接
+			// 落到精确目标帧。SVG fallback 不参与：它只在 ready 时同一帧把
+			// 同一 polyline 换成真实 points（Node 测试环境因此不会卡在占位）。
+			useEffect(() => {
+				const token = curveMorphRequestRef.current;
+				if (surfacePending || !canCanvas || token === null || curveMorphRef.current >= 1) return undefined;
+				stopCurveMorphPlayback();
+				curveMorphActiveRef.current = true;
+				let alive = true;
+				const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+				const finish = () => {
+					if (!alive || token !== curveMorphTokenRef.current) return;
+					alive = false;
+					stopCurveMorphPlayback();
+					curveMorphRef.current = 1;
+					curveMorphRequestRef.current = null;
+					setCurveRedrawTick((v) => v + 1);
+				};
+				let started = null;
+				const step = (frameNow) => {
+					if (!alive || token !== curveMorphTokenRef.current) return;
+					const ts = typeof frameNow === "number" && Number.isFinite(frameNow) ? frameNow : nowMs();
+					if (started === null) started = ts;
+					const u = Math.min(1, Math.max(0, (ts - started) / CURVE_MORPH_MS));
+					if (u >= 1) { finish(); return; }
+					const eased = 1 - (1 - u) ** 3;
+					curveMorphRef.current = eased;
+					setCurveRedrawTick((v) => v + 1);
+					curveMorphRafRef.current = requestAnimationFrame(step);
+				};
+				curveMorphRafRef.current = requestAnimationFrame(step);
+				curveMorphTimerRef.current = setTimeout(finish, CURVE_MORPH_GUARD_MS);
+				return () => {
+					alive = false;
+					if (curveMorphRafRef.current !== 0 && typeof cancelAnimationFrame === "function") {
+						try { cancelAnimationFrame(curveMorphRafRef.current); } catch { /* stub */ }
+					}
+					curveMorphRafRef.current = 0;
+					if (curveMorphTimerRef.current !== null) { clearTimeout(curveMorphTimerRef.current); curveMorphTimerRef.current = null; }
+					curveMorphActiveRef.current = false;
+				};
+			}, [surfacePending, canCanvas, sessionId]);
 			// 曲线密图层（回合带、折线、断点、选区、锚点线）画到 Canvas：
 			// 缩放每帧只重画像素，不重建 ~85 个 turn 的 SVG 节点。悬停/停留
 			// 摘要卡、选区 tag 仍是 DOM。任何异常都回退旧 SVG 分支。
@@ -614,14 +873,22 @@ import { applyDisplay } from "../view.js";
 						curveColorsRef.current = resolveAtlasCurveColors(canvas.parentElement ?? canvas);
 						curveThemeRef.current = theme;
 					}
-					drawCurveAtlas(ctx, {
-						width: rect.width, height: rect.height,
-						cum, view, fullYMax, minT, maxT, idleMap, turns, breaks,
-						hoverTurn, hoverBreak, highlightTurn, selFrom, selTo,
-						anchorT: anchorRef.current === null ? null : anchorRef.current.t,
-						colors: curveColorsRef.current,
-						lanes: stickyLanePlan, laneMix: laneMixShown,
-					});
+					if (surfacePending) {
+						// 完整骨架先清屏并铺底，占位主线随后只描一条线（clear:false，
+						// 不再清掉骨架）；同帧只清一次，不留上一帧残影。
+						drawCurveSkeleton(ctx, { width: rect.width, height: rect.height, colors: curveColorsRef.current });
+						drawCurvePlaceholder(ctx, { width: rect.width, height: rect.height, colors: curveColorsRef.current, clear: false });
+					} else {
+						drawCurveAtlas(ctx, {
+							width: rect.width, height: rect.height,
+							cum, view, fullYMax, minT, maxT, idleMap, turns: shownTurns, breaks: shownBreaks,
+							hoverTurn: shownHoverTurn, hoverBreak: shownHoverBreak, highlightTurn, selFrom, selTo,
+							anchorT: anchor === null ? null : anchor.t,
+							colors: curveColorsRef.current,
+							lanes: stickyLanePlan, laneMix: laneMixShown,
+							curveMorph: curveMorphRef.current,
+						});
+					}
 				} catch {
 					setCurveCanvasBroken(true);
 				}
@@ -639,10 +906,11 @@ import { applyDisplay } from "../view.js";
 				return () => { try { ro?.disconnect(); } catch { /* ignore */ } };
 			}, [canCanvas]);
 			void curveRedrawTick;
-			return jsxs("div", { className: "dp_curveWrap", onPointerLeave: () => { lastPointerRef.current = null; setHoverTurn(null); setHoverBreak(null); hideDwell(); }, children: [
-				breakDragPreview !== null && jsxs("div", {
-					className: "dp_curveDragGuide", style: { left: pctAt(breakDragPreview) }, "aria-hidden": true,
-					children: jsx("span", { className: "dp_curveDragTag", children: fmtClockMs(breakDragPreview) }),
+			return jsxs("div", { className: `dp_curveWrap${!surfacePending && breakDragPreview !== null ? " dp_curveDropTarget" : ""}`, onPointerLeave: () => { lastPointerRef.current = null; setHoverTurn(null); setHoverBreak(null); setBreakDragPreview(null); hideDwell(); }, children: [
+				!surfacePending && breakNotice !== null && jsx("span", { className: "dp_breakNotice", role: "status", children: t(breakNotice) }),
+				!surfacePending && breakDragPreview !== null && jsxs("div", {
+					className: `dp_curveDragGuide${breakDragPreview.snapped ? " dp_curveDragGuideSnapped" : ""}`, style: { left: pctAt(breakDragPreview.time) }, "aria-hidden": true,
+					children: jsx("span", { className: "dp_curveDragTag", children: `${fmtClockMs(breakDragPreview.time)}${breakDragPreview.snapped ? ` · ${t("sessionBreakSnapTag")}` : ""}` }),
 				}),
 				canCanvas ? jsx("canvas", {
 					ref: svgRef,
@@ -664,7 +932,7 @@ import { applyDisplay } from "../view.js";
 						// 可点击的回合带铺一层 surface 底（亮色主题是白，暗色是抬起的
 						// surface）；未激活时间不再单独涂灰——它与背景同色，不再需要
 						// 图例。band 置于一切之下，不参与命中。
-						turns.map((tr, i) => {
+						shownTurns.map((tr, i) => {
 							const x0 = x(tr.start);
 							const x1 = x(tr.end ?? tr.start);
 							if (x1 <= 0 || x0 >= W) return null;
@@ -687,14 +955,14 @@ import { applyDisplay } from "../view.js";
 								] }, `lane${li}`);
 							}),
 						}, "lanes"),
-						turns.map((tr, i) => {
+						shownTurns.map((tr, i) => {
 							const hot = highlightTurn === i + 1;
 							const band = laneBandAt(i);
 							const bandH = Math.max(0, band.bottom - band.top);
 							// 弱提示：zoom candidate 只画细描边（不再整块蓝填充、
 							// 不再加粗蓝线——那是抢 hover 的假高亮）。
 							const endX = Number.isFinite(tr.end) ? x(tr.end) : null;
-							const nextStartX = turns[i + 1] !== undefined ? x(turns[i + 1].start) : null;
+							const nextStartX = shownTurns[i + 1] !== undefined ? x(shownTurns[i + 1].start) : null;
 							const nextSameLane = stickyLanePlan.active !== true || stickyLanePlan.rows[i + 1] === stickyLanePlan.rows[i];
 							const endDuplicated = nextSameLane && nextStartX !== null && Math.abs(endX - nextStartX) <= 0.5;
 							return jsxs("g", { children: [
@@ -717,9 +985,32 @@ import { applyDisplay } from "../view.js";
 							x: hoverBandRect.x, y: hoverBandRect.top, width: Math.max(0, hoverBandRect.width), height: Math.max(0, hoverBandRect.bottom - hoverBandRect.top),
 							fill: "var(--dsw-alias-state-business-primary)", opacity: 0.15,
 						}),
+						// pending：同一 <svg> 内先铺与 Canvas 同语言的完整图表骨架
+						// （浅色回合带占位 rect、横向网格/基线/顶部参考线、竖向虚线
+						// 参考线），无文字/数值/tooltip。随后同一个 key="line" 的
+						// <polyline> 画左下→右上占位对角线；就绪后该骨架组移除，
+						// 同一 polyline 节点原地换成真实数据 points。
+						surfacePending && jsx("g", {
+							key: "plotSkeleton", className: "dp_plotSkeleton", "aria-hidden": true,
+							children: [
+								...CURVE_SKELETON_TURN_BANDS.map(([left, bandWidth], i) => jsx("rect", {
+									key: `sband${i}`, x: left * W, y: 0, width: bandWidth * W, height: H,
+									fill: "var(--dsw-alias-border-l2)", opacity: i % 2 === 0 ? 0.10 : 0.065,
+								})),
+								...CURVE_SKELETON_GRID_FRACTIONS.map((f, i) => jsx("line", {
+									key: `sgrid${i}`, x1: 0, y1: f * H, x2: W, y2: f * H,
+									stroke: "var(--dsw-alias-border-l2)", strokeWidth: 1,
+									opacity: i === 0 ? 0.42 : i === CURVE_SKELETON_GRID_FRACTIONS.length - 1 ? 0.52 : 0.24,
+								})),
+								...CURVE_SKELETON_REF_FRACTIONS.map((f, i) => jsx("line", {
+									key: `sref${i}`, x1: f * W, y1: 0, x2: f * W, y2: H,
+									stroke: "var(--dsw-alias-border-l2)", strokeWidth: 1, strokeDasharray: "3 4", opacity: 0.32,
+								})),
+							],
+						}, "plotSkeleton"),
 						jsx("polyline", { key: "line", points, fill: "none", stroke: "var(--dsw-alias-state-business-primary)", strokeWidth: 2 }),
-						breaks.map((b, i) => {
-							const hot = hoverBreak === b;
+						shownBreaks.map((b, i) => {
+							const hot = shownHoverBreak === b;
 							return jsx("line", {
 								key: `b${i}`, x1: x(b), y1: 0, x2: x(b), y2: H,
 								stroke: "var(--dsw-alias-color-danger, #e5484d)", strokeWidth: hot ? 3 : 2, opacity: hot ? 1 : 0.85,
@@ -737,9 +1028,9 @@ import { applyDisplay } from "../view.js";
 						}),
 					],
 				}),
-				// 「＋ 打打断点」两段式落点：armed 后下一次有效单击才落，Esc/
+				// 「＋ 断点」两段式落点：armed 后下一次有效单击才落，Esc/
 				// 再点取消；已达上限就禁用。优先级低于断点红线的删除。
-				gesture !== null && gesture.mode === "select" && selFrom !== null && jsx("span", {
+				shownGesture !== null && shownGesture.mode === "select" && selFrom !== null && selTo !== null && jsx("span", {
 					className: "dp_curveTag", style: { left: pctAt((selFrom + selTo) / 2) },
 					children: `${fmtClockMs(selFrom)} → ${fmtClockMs(selTo)} · ${quotaDur(Math.max(1, selTo - selFrom), t)} · ${t("sessionDragZoomHint")}`,
 				}),
@@ -785,10 +1076,10 @@ import { applyDisplay } from "../view.js";
 		 *  summary) at second accuracy. */
 		const EMPTY_DETAIL_MODELS = [];
 		const EMPTY_DETAIL_ACTIVITY = [];
-		export function SessionDetail({ sessionId, pricing = [], fx = {}, monthly = [], costEnabled = true, models = EMPTY_DETAIL_MODELS, auxShape = null, catalog = null, names, t, zoom: zoomProp = undefined, onZoomChange = null, onZoomReset = null, onTurnDrill = null, zoomHint = null, highlightTurn = null, preloaded = undefined, activityExtra = EMPTY_DETAIL_ACTIVITY, subagentView = false, subagentReady = false, subagentCount = 0, onSubagentViewChange = null, laneMode = false, breaks: breaksProp = undefined, breakArmed: breakArmedProp = undefined, onBreakAdd = null, onBreakRemove = null, onBreakArmToggle = null, hideIdle: hideIdleProp = undefined, onHideIdleChange = null, chrome = "full", breakDragBridge = null, wheelBridge = null }) {
+		export function SessionDetail({ sessionId, pricing = [], fx = {}, monthly = [], costEnabled = true, models = EMPTY_DETAIL_MODELS, auxShape = null, catalog = null, names, t, zoom: zoomProp = undefined, onZoomChange = null, onZoomReset = null, onTurnDrill = null, zoomHint = null, highlightTurn = null, preloaded = undefined, pending = false, activityExtra = EMPTY_DETAIL_ACTIVITY, subagentView = false, subagentReady = false, subagentCount = 0, onSubagentViewChange = null, laneMode = false, breaks: breaksProp = undefined, breakArmed: breakArmedProp = undefined, onBreakAdd = null, onBreakRemove = null, onBreakArmToggle = null, hideIdle: hideIdleProp = undefined, onHideIdleChange = null, chrome = "full", breakDragBridge = null, wheelBridge = null }) {
 			// Hooks first — every render path (loading / error / ready) must
 			// call the same hook set in the same order, or React throws #310.
-			const [state, setState] = useState(() => preloaded !== undefined
+			const [state, setState] = useState(() => (!pending && preloaded !== undefined && preloaded !== null)
 				? { status: "ready", data: preloaded, error: null }
 				: { status: "loading", data: null, error: null });
 			/** 断点随「退出保留」持久化（按会话隔离，换会话绝不串场）：挂载
@@ -817,7 +1108,10 @@ import { applyDisplay } from "../view.js";
 				// SessionDetail 一挂载就会清掉 famDrill.zoom —— 下钻进去的回合
 				// 视窗被抹回整段时间轴，缩放也就无法“退”回它。
 				if (zoomProp === undefined) setZoom(null);
-				if (preloaded !== undefined) {
+				// 明细 pending 是父层控制的占位态：不发起真实 fetch，也不把
+				// state 钉成 ready；数据由父层在同一次 render 直接给 preloaded。
+				if (pending) return undefined;
+				if (preloaded !== undefined && preloaded !== null) {
 					setState({ status: "ready", data: preloaded, error: null });
 					return () => { alive = false; };
 				}
@@ -833,7 +1127,17 @@ import { applyDisplay } from "../view.js";
 					.then((data) => { applyEchoedCard(data.card, data.cardOrigin); applyDisplay(data.displayCurrency, data.fx?.usdToCny); if (alive) setState({ status: "ready", data, error: null }); })
 					.catch((error) => { if (alive) setState({ status: "error", data: null, error: String(error?.message ?? error) }); });
 				return () => { alive = false; };
-			}, [sessionId, preloaded]);
+			}, [sessionId, preloaded, pending]);
+			// 渲染阶段用最新 props 推导「有效」状态/数据：父层在同一次 render
+			// 把 pending 置 false 并交出 preloaded 时，这一帧就必须按真实数据
+			// 出图，不能等 effect 同步 state——否则会先落入 events.length===0 的
+			// 「无用量」分支，把已经建立的 CurveCanvas 卸载掉再重建。
+			// pending 一律占位（即使手里已有上一份数据也不冒充已就绪）；
+			// 非 pending 且 preloaded 可用时 preloaded 优先于内部 fetch state。
+			const preloadedReady = !pending && preloaded !== undefined && preloaded !== null;
+			const effectiveData = pending ? null : (preloadedReady ? preloaded : state.data);
+			const effectiveStatus = pending ? "pending" : (preloadedReady ? "ready" : state.status);
+			const effectiveError = pending ? null : (preloadedReady ? null : state.error);
 			// The event window is computed before the early returns so the
 			// wheel effect below binds to stable minT/maxT on every path.
 			// Derive ONCE per (payload, model filter): every parent re-render
@@ -842,43 +1146,46 @@ import { applyDisplay } from "../view.js";
 			const modelSig = Array.isArray(models) ? models.map(String).join("\u0000") : "";
 			const events = useMemo(() => {
 				const modelSet = modelFilterSet("", models);
-				return (Array.isArray(state.data?.events) ? state.data.events : [])
+				return (Array.isArray(effectiveData?.events) ? effectiveData.events : [])
 					.filter((e) => e !== null && typeof e === "object" && keyMatchesFilter(modelSet, e.key))
 					.sort((a, b) => a.t - b.t);
-			}, [state.data, modelSig]);
+			}, [effectiveData, modelSig]);
 			const minT = events.length > 0 ? events[0].t : 0;
 			const maxT = events.length > 0 ? events[events.length - 1].t : 1;
 			const fullSpan = Math.max(1, maxT - minT);
 			// All hooks stay above the early returns: loading / error / ready
 			// must call the same hook set in the same order.
-			const turns = useMemo(() => (Array.isArray(state.data?.turns) ? state.data.turns : []), [state.data]);
-			const stepStarts = useMemo(() => (Array.isArray(state.data?.turnDetails) ? state.data.turnDetails : [])
+			const turns = useMemo(() => (Array.isArray(effectiveData?.turns) ? effectiveData.turns : []), [effectiveData]);
+			const stepStarts = useMemo(() => (Array.isArray(effectiveData?.turnDetails) ? effectiveData.turnDetails : [])
 				.flatMap((d) => Array.isArray(d?.steps) ? d.steps : [])
 				.map((st) => st?.start)
-				.filter((x) => Number.isFinite(x)), [state.data]);
+				.filter((x) => Number.isFinite(x)), [effectiveData]);
 			const idleSpans = useMemo(() => curveIdleSpans(turns, events, CURVE_IDLE_MIN_MS, [
 				...stepStarts,
 				...(Array.isArray(activityExtra) ? activityExtra : []),
 			], { includeTurnGaps: true, minT, maxT }), [turns, events, stepStarts, activityExtra, minT, maxT]);
-			const segments = useMemo(() => (state.status === "ready" ? breaksSegments(events, breaks, { pricing, fx, monthly, models, catalog }) : []),
-				[state.status, events, breaks, pricing, fx, monthly, modelSig, catalog]);
+			const segments = useMemo(() => (effectiveStatus === "ready" ? breaksSegments(events, breaks, { pricing, fx, monthly, models, catalog }) : []),
+				[effectiveStatus, events, breaks, pricing, fx, monthly, modelSig, catalog]);
 			const idleGapCount = idleSpans.length;
 			/** The committed window for the reset chip's label (null = whole
 			 *  session). The animated viewport lives inside CurveCanvas; the
 			 *  chip speaks only in settled terms. */
 			const chipWin = zoom === null || zoom === undefined ? null : curveClampWindow(zoom.from, zoom.to, minT, maxT, MIN_ZOOM_MS);
-			if (state.status === "loading") {
+			if (effectiveStatus === "loading") {
 				return jsxs("div", { className: "dp_sessDetail", children: [jsx("div", { className: "dp_progressInline", role: "status", children: [
 					jsx(PulseProgress, { t, compact: true }),
 					jsx("span", { className: "dp_setMsg", children: t("loading") }),
 				] })] });
 			}
-			if (state.status === "error") {
+			if (effectiveStatus === "error") {
 				return jsxs("div", { className: "dp_sessDetail", children: [
-					jsx("span", { className: "dp_setMsgErr", children: fill(t("sessionLoadFailed"), { err: state.error }) }),
+					jsx("span", { className: "dp_setMsgErr", children: fill(t("sessionLoadFailed"), { err: effectiveError }) }),
 				] });
 			}
-			if (events.length === 0) {
+			// pending 时没有 events 是预期的：继续渲染同一张 CurveCanvas 的
+			// 完整图表骨架，绝不走「无用量」早返回。只有非 pending 且确实没有
+			// 任何事件时才显示原来的无用量文案。
+			if (!pending && events.length === 0) {
 				return jsx("div", { className: "dp_sessDetail", children: jsx("span", { className: "dp_setMsg", children: t("sessionNoUsage") }) });
 			}
 			const commitBreak = (t) => {
@@ -898,19 +1205,19 @@ import { applyDisplay } from "../view.js";
 				return next;
 				});
 			};
-			// 「＋ 打断点」的两段式状态在这里持有：按钮在辅助调用行（无 aux
+			// 「＋ 断点」的两段式状态在这里持有：按钮在辅助调用行（无 aux
 			// 事件时同位置给兜底轻量行），不在图内悬浮。
 			const armBreak = (next) => {
 				if (typeof onBreakArmToggle === "function") { onBreakArmToggle(next); return; }
 				setBreakArmed((v) => (typeof next === "boolean" ? next : !v));
 			};
-			const curve = jsx(CurveCanvas, { events, turns, breaks, idleSpans, zoom, onZoomCommit: setZoom, onBreakAdd: commitBreak, onBreakRemove: removeBreak, onTurnDrill, breakArmed, onBreakArmToggle: armBreak, highlightTurn, hideIdle, minT, maxT, fullSpan, t, laneMode, breakDragBridge, wheelBridge });
+			const curve = jsx(CurveCanvas, { events, turns, breaks, idleSpans, zoom, onZoomCommit: setZoom, onBreakAdd: commitBreak, onBreakRemove: removeBreak, onTurnDrill, breakArmed, onBreakArmToggle: armBreak, highlightTurn, hideIdle, minT, maxT, fullSpan, t, laneMode, breakDragBridge, wheelBridge, pending, sessionId });
 			if (chrome === "plot") {
 				return jsx("div", { className: "dp_sessDetail dp_sessDetailPlot", children: curve });
 			}
 			return jsxs("div", { className: "dp_sessDetail", children: [
 				jsx(SessionPlotHead, {
-					data: state.data, events, turns, activityExtra,
+					data: effectiveData, events, turns, activityExtra, pending,
 					breaks, breakArmed, onBreakArmToggle: armBreak,
 					breakDragBridge,
 					hideIdle, onToggleHideIdle: () => { if (typeof onHideIdleChange === "function") onHideIdleChange(!hideIdle); else setHideIdleState((v) => !v); },
@@ -919,28 +1226,49 @@ import { applyDisplay } from "../view.js";
 				}),
 				curve,
 				jsx(SessionAnalysisFooter, {
-					data: state.data, events, turns, breaks, onBreakRemove: removeBreak,
+					data: effectiveData, events, turns, breaks, onBreakRemove: removeBreak,
 					t, pricing, fx, monthly, costEnabled, models, catalog, names,
-					zoom, onZoomReset: resetZoom,
+					zoom: pending ? null : zoom, onZoomReset: resetZoom,
 				}),
 			] });
 		}
 
-		/** Break-arm button + armed hint; shared by the overview plot header and
-		 *  the compact StepMix header row. At the ceiling it stays visible but
-		 *  disabled, so chips/segment rows below never disappear. */
-		function breakArmControlNodes({ breaks, breakArmed, onBreakArmToggle, t, breakDragBridge = null }) {
-			const armDisabled = breaks.length >= MAX_SESSION_BREAKS;
+		/** 自绘抓手 inline SVG（16×16 视窗、实心 currentColor）：圆润掌形 +
+		 *  四个指节胶囊（靠留白缝隙区分手指，非细描边竖线）+ 左侧扣回的
+		 *  拇指胶囊，小尺寸下仍是清晰的闭合抓握手轮廓。 */
+		const BREAK_GRAB_ICON = jsxs("svg", {
+			className: "dp_breakGrabIcon", width: 16, height: 16, viewBox: "0 0 16 16",
+			fill: "currentColor", "aria-hidden": true,
+			children: jsx("path", { d: "M3.6 3.8a1 1 0 0 1 2 0V8.8a1 1 0 0 1-2 0ZM6.1 3.2a1 1 0 0 1 2 0V8.8a1 1 0 0 1-2 0ZM8.6 3.5a1 1 0 0 1 2 0V8.8a1 1 0 0 1-2 0ZM11.1 4.4a1 1 0 0 1 2 0V8.8a1 1 0 0 1-2 0ZM5.4 8.6h5.7a2.2 2.2 0 0 1 2.2 2.2v.2a2.3 2.3 0 0 1-2.3 2.3H5.5a2.3 2.3 0 0 1-2.3-2.3v-.2A2.2 2.2 0 0 1 5.4 8.6ZM3.3 8.7h1.2a1.3 1.3 0 0 1 0 2.6H3.3a1.3 1.3 0 0 1 0-2.6Z" }),
+		});
+
+		/** Break-arm button (grab icon + short label only; no tooltip / armed
+		 *  inline copy); shared by the overview plot header and the compact
+		 *  StepMix header row. At the ceiling it stays visible but
+		 *  disabled, so chips/segment rows below never disappear — and the drag
+		 *  bridge wrapper is not mounted at all, so a full list can never start
+		 *  a drag either. */
+		function breakArmControlNodes({ breaks, breakArmed, onBreakArmToggle, t, breakDragBridge = null, locked = false }) {
+			// locked：数据未到（pending）时按钮留在原位但禁用，不进入 armed
+			// 态、不响应拖放落点；数据到达后原位恢复可用。
+			const shownArmed = locked ? false : breakArmed;
+			const armDisabled = locked || breaks.length >= MAX_SESSION_BREAKS;
 			const nodes = [];
 			if (typeof onBreakArmToggle === "function") {
 				const pill = jsx(PillBtn, {
-					active: breakArmed,
-					disabled: armDisabled && !breakArmed,
+					active: shownArmed,
+					disabled: armDisabled && !shownArmed,
 					onClick: onBreakArmToggle,
-					title: breakArmed ? t("sessionBreakArmedHint") : t("sessionBreakDragHint"),
-					children: breakArmed ? t("sessionBreakDisarm") : t("sessionBreakArm"),
+					// 稳定自定义类：wrapper[data-pressed] 按压反馈只作用于本按钮。
+					className: "dp_breakArmBtn",
+					// armed 时短文案不变，激活态样式 + aria-label 表达「再点取消」。
+					"aria-label": shownArmed ? t("sessionBreakDisarm") : undefined,
+					children: jsx("span", { className: "dp_breakBtnContent", children: [
+						BREAK_GRAB_ICON,
+						jsx("span", { children: t("sessionBreakArm") }),
+					] }),
 				});
-				if (breakDragBridge !== null && breakDragBridge !== undefined && typeof breakDragBridge.begin === "function") {
+				if (!armDisabled && breakDragBridge !== null && breakDragBridge !== undefined && typeof breakDragBridge.begin === "function") {
 					nodes.push(jsx("span", {
 						key: "arm",
 						className: "dp_breakDragWrap",
@@ -948,6 +1276,8 @@ import { applyDisplay } from "../view.js";
 						onPointerMove: (e) => breakDragBridge.move(e),
 						onPointerUp: (e) => breakDragBridge.end(e),
 						onPointerCancel: () => breakDragBridge.cancel(),
+						// 捕获在松手前被系统收回（窗口失焦等）时也清掉按下态与引导线。
+						onLostPointerCapture: () => breakDragBridge.cancel(),
 						onClickCapture: (e) => {
 							if (breakDragBridge.consumeClickSuppression()) { e.preventDefault?.(); e.stopPropagation?.(); }
 						},
@@ -955,7 +1285,6 @@ import { applyDisplay } from "../view.js";
 					}));
 				} else nodes.push(jsx(PillBtn, { key: "arm", ...pill.props }));
 			}
-			if (breakArmed) nodes.push(jsx("span", { key: "armhint", className: "dp_curveArmHint", children: t("sessionBreakArmedHint") }));
 			return nodes;
 		}
 
@@ -973,7 +1302,7 @@ import { applyDisplay } from "../view.js";
 			hideIdle = true, onToggleHideIdle = null,
 			t, pricing = [], fx = {}, monthly = [], costEnabled = true, models = EMPTY_DETAIL_MODELS, auxShape = null,
 			subagentView = false, subagentReady = false, subagentCount = 0, onSubagentViewChange = null,
-			breakDragBridge = null,
+			breakDragBridge = null, pending = false,
 		}) {
 			const modelSig = Array.isArray(models) ? models.map(String).join("\u0000") : "";
 			const ev = useMemo(() => {
@@ -995,8 +1324,14 @@ import { applyDisplay } from "../view.js";
 			], { includeTurnGaps: true, minT, maxT }), [turnList, ev, stepStarts, activityExtra, minT, maxT]);
 			const aux = auxBillSummary(data, auxShape, pricing, monthly, fx, costEnabled);
 			const hasSubagentToggle = typeof onSubagentViewChange === "function";
+			const pendingNote = pending ? t("usageFamilyDetailLoading") : null;
 			const nodes = [];
-			if (aux.count > 0) {
+			if (pending) {
+				// 图表骨架加载中的低调状态提示：只占这一行左侧，
+				// 不替代主图、不改变舞台高度；单行省略、不换行（完整文案在
+				// title 里悬停可看），数据到达后同位置换成真实控件。
+				nodes.push(jsx("span", { key: "pending", className: "dp_uvNote dp_uvPlotPendingNote", role: "status", title: pendingNote, children: pendingNote }));
+			} else if (aux.count > 0) {
 				nodes.push(
 					jsx("span", { key: "auxname", className: "dp_auxBillName", children: t("detailAuxTitle") }),
 					jsx("span", { key: "auxline", children: fill(t("detailAuxLine"), { s: aux.searchN, t: aux.titleN }) }),
@@ -1006,22 +1341,25 @@ import { applyDisplay } from "../view.js";
 				if (costEnabled && aux.cost > 0) nodes.push(jsx("span", { key: "auxcost", children: `≈${moneyCny(aux.cost)}` }));
 			}
 			nodes.push(jsxs("span", { key: "controls", className: "dp_curveArmRow", children: [
-				idleSpans.length > 0 && typeof onToggleHideIdle === "function" && jsx(PillBtn, {
+				// pending 时「不显示闲置」还没有可判定的空档：按钮先以禁用态
+				// 占位，避免它随数据到达突然出现把右侧控件挤动。
+				(pending || idleSpans.length > 0) && typeof onToggleHideIdle === "function" && jsx(PillBtn, {
 					active: hideIdle,
+					disabled: pending,
 					onClick: onToggleHideIdle,
 					title: t("usageHideIdleHint"),
 					children: t("usageHideIdle"),
 				}),
 				hasSubagentToggle && jsx(PillBtn, {
 					active: subagentView,
-					disabled: !subagentReady,
-					onClick: () => { if (subagentReady) onSubagentViewChange(!subagentView); },
+					disabled: pending || !subagentReady,
+					onClick: () => { if (!pending && subagentReady) onSubagentViewChange(!subagentView); },
 					title: subagentReady ? fill(t("usageSubagentViewHint"), { n: subagentCount }) : t("usageSubagentLoading"),
 					children: t("usageSubagentView"),
 				}),
-				...breakArmControlNodes({ breaks, breakArmed, onBreakArmToggle, t, breakDragBridge }),
+				...breakArmControlNodes({ breaks, breakArmed, onBreakArmToggle, t, breakDragBridge, locked: pending }),
 			] }));
-			return jsx("div", { className: "dp_auxBill dp_uvPlotHead", children: nodes });
+			return jsx("div", { className: `dp_auxBill dp_uvPlotHead${pending ? " dp_uvPlotPending" : ""}`, children: nodes });
 		}
 
 		/** Compact arm-only toolbar for the turn layer; rendered inside
@@ -1032,12 +1370,17 @@ import { applyDisplay } from "../view.js";
 
 		/** Below-stage analysis footer: break chips, count, zoom reset and the
 		 *  real-time segment table. Never unmounted by overview/turn swaps and
-		 *  never needs pointer events from a plot. */
+		 *  never needs pointer events from a plot. skeleton 模式是同一组件、
+		 *  同一套容器的加载变体：真实 .dp_sessDetailChrome / .dp_breakRow /
+		 *  .dp_segTable 网格与行高原样保留，提示行与表头是真实静态文案，
+		 *  数据格换静态灰线；唯一可读的加载状态由 `status` 节点传入
+		 *  （role=status），其余骨架整体 aria-hidden。不编造断点/分段数据。 */
 		export function SessionAnalysisFooter({
 			data = null, events = EMPTY_DETAIL_ACTIVITY, turns = EMPTY_DETAIL_ACTIVITY,
 			breaks = [], onBreakRemove = null,
 			t, pricing = [], fx = {}, monthly = [], costEnabled = true, models = EMPTY_DETAIL_MODELS, catalog = null, names = null,
 			zoom = null, onZoomReset = null,
+			skeleton = false, status = null,
 		}) {
 			const modelSig = Array.isArray(models) ? models.map(String).join("\u0000") : "";
 			const ev = useMemo(() => {
@@ -1052,10 +1395,34 @@ import { applyDisplay } from "../view.js";
 			const segments = useMemo(() => breaksSegments(ev, breaks, { pricing, fx, monthly, models, catalog }),
 				[ev, breaks, pricing, fx, monthly, modelSig, catalog]);
 			const chipWin = zoom === null || zoom === undefined ? null : curveClampWindow(zoom.from, zoom.to, minT, maxT, MIN_ZOOM_MS);
+			if (skeleton) {
+				return jsxs("div", { className: "dp_sessDetailChrome", children: [
+					jsxs("div", { className: "dp_breakRow", children: [
+						jsx("span", { className: "dp_breakHint", "aria-hidden": "true", children: t("sessionAddBreak") }),
+						jsx("span", { className: "dp_breakCount", "aria-hidden": "true", children: `${t("sessionBreaks")} 0/${MAX_SESSION_BREAKS}` }),
+						status !== null && status !== undefined ? status : null,
+					] }, "breaks"),
+					jsx("div", { className: "dp_segTable", "aria-hidden": "true", children: [
+						jsxs("div", { className: "dp_tableRow dp_tableHead", children: [
+							jsx("span", { children: t("sessionSegment") }),
+							jsx("span", { children: `${t("sessionSegFrom")} → ${t("sessionSegTo")}` }),
+							jsx("span", { children: t("sessionTopModel") }),
+							jsx("span", { className: "dp_thNum", children: t("colTokens") }),
+							jsx("span", { className: "dp_thNum", children: t("chipCost") }),
+						] }, "head"),
+						jsxs("div", { className: "dp_tableRow dp_uvSkRow", children: [
+							jsx("span", { className: "dp_tableRank", children: jsx(SkeletonLine, { className: "dp_uvSkCell" }) }),
+							jsx("span", { className: "dp_tableName", children: jsx(SkeletonLine, { className: "dp_uvSkCell" }) }),
+							jsx("span", { className: "dp_tableName", children: jsx(SkeletonLine, { className: "dp_uvSkCell" }) }),
+							jsx("span", { className: "dp_tableNum", children: jsx(SkeletonLine, { className: "dp_uvSkCell" }) }),
+							jsx("span", { className: "dp_tableNum", children: jsx(SkeletonLine, { className: "dp_uvSkCell" }) }),
+						] }, "skrow"),
+					] }, "segments"),
+				] });
+			}
 			return jsx("div", { className: "dp_sessDetailChrome", children: [
 				jsxs("div", { className: "dp_breakRow", children: [
-					jsx("span", { className: "dp_breakHint", children: fill(t("sessionAddBreak"), { n: MAX_SESSION_BREAKS }) }),
-					jsx("span", { className: "dp_breakTurn", children: t("sessionTurnHint") }),
+					jsx("span", { className: "dp_breakHint", children: t("sessionAddBreak") }),
 					zoom !== null && zoom !== undefined && chipWin !== null && jsx("button", {
 						type: "button", className: "dp_breakChip dp_zoomReset",
 						onClick: () => { if (typeof onZoomReset === "function") onZoomReset(); },

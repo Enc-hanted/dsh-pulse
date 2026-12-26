@@ -2,10 +2,10 @@
 
 [简体中文](../COMPATIBILITY.md) · **English**
 
-dsh-pulse is one build for every supported dsh generation: host capabilities are probed at runtime, and a missing seat degrades only itself.
+dsh-pulse does not ship separate builds per dsh version: host capabilities are probed at runtime, and a missing seat degrades only itself.
 
 - [Support matrix](#support-matrix)
-- [How the floor is evaluated](#how-the-floor-is-evaluated)
+- [Version gate and test notes](#version-gate-and-test-notes)
 - [Runtime degradation](#runtime-degradation)
 - [Guardrails](#guardrails)
 - [Terminal face (dsh-tui)](#terminal-face-dsh-tui)
@@ -15,7 +15,7 @@ dsh-pulse is one build for every supported dsh generation: host capabilities are
 
 | Component | Supported | Notes |
 | --- | --- | --- |
-| dsh host | `>=0.2.0-rc.2 <0.4` | the 0.2.x and 0.3.x families, prereleases included; 0.1.x is not supported |
+| dsh host | no version gate | no `engines.dsh` declaration and no version range on the DSH seam peers; see the test notes below; versions not listed are not guaranteed |
 | Node.js | `>=22.19` | |
 | Web frontend | full panel + session overlay | the client side declares `platform: "web"` |
 | dsh-tui (optional) | `>=0.13.0 <0.17`, verified on 0.16.1 | a separate third-party terminal frontend, installed on its own |
@@ -25,11 +25,35 @@ The stats payload is mutually readable across projection schemas 2–4, so a hos
 
 Seam packages (`@deepseek-ai/dsh-credentials`, `@deepseek-ai/dsh-storage-domain`) are **peer dependencies**, never direct dependencies: the host resolves linked-root modules by intercepting the peer list, so a private copy inside the plugin would silently shadow the host's own seam (the 0.1.7-inside-a-0.2.1-host skew). The startup log prints `dsh-pulse <version> on seams dsh-credentials <version> / dsh-storage-domain <version>` so a version skew is visible without dissecting `node_modules`.
 
-## How the floor is evaluated
+## Version gate and test notes
 
-`engines.dsh` decides on its own when present: dsh's plugin compatibility check (`dsh-app-boot`) evaluates `satisfies(version, range, { includePrerelease: true })`, and if the plugin declares `engines.dsh` that verdict alone decides; peer ranges are ignored. Older kernels that predate `engines.dsh` check peer ranges only. Both paths are satisfied by declaring `>=0.2.0-rc.2 <0.4` everywhere, which is why a single floor covers hosts running 0.2.x and 0.3.x, prereleases included. Note that an upper bound like `<0.3` does not admit `0.3.0-alpha.1`: a prerelease belongs to `0.3.0` in semver, so the bound must be `<0.4` or the declaration must use a lower bound such as `^0.3.0-alpha.1`.
+dsh-pulse no longer sets a dsh host version gate: `package.json` declares no `engines.dsh`, and the two DSH seam peers (`@deepseek-ai/dsh-credentials`, `@deepseek-ai/dsh-storage-domain`) carry the range `"*"`. Both places matter: DSH decides by `engines.dsh` alone when it is present and only evaluates every `@deepseek-ai/dsh*` peer range when it is absent. Both used to say `>=0.2.0-rc.2 <0.4`, so deleting only `engines.dsh` would still leave the peer ranges rejecting 0.4.0-alpha.1 with `incompatible-version`. Compatibility is now documented by the measurements below rather than enforced by a semver declaration.
 
-> **Why not a single point floor?** A floor of `>=0.2.1-alpha.5` made the dsh-tui kernel (0.2.0-rc.2 at the time) reject the whole bundle with `skipping profile bundle "dsh-pulse"`. web and dsh-tui are two different kernels; the floor must describe the family, not one running copy.
+### Test record
+
+Latest test: **2026-12-24**, Windows, Node.js **v24.14.1**, DSH **0.4.0-alpha.1** (`@deepseek-ai/dsh` and the shipped Web packages at the same version), `web` profile, source directory mounted through `link:`.
+
+- **Loading**: after removing the gate and recomposing, `dsh-pulse@0.7.0` no longer reports `incompatible-version`; the bundle lists its `pulse` and `pulse-tui` rows, `include:pulse` is `enabled: true` with `fiberPhase: active`, and `include:pulse-tui` stays disabled in the web profile by design. After activation of the main instance, the modification times of `pulse_balance.json` and `pulse_quota.json` refreshed as well.
+- **Client registration**: the live slot tree of the connected 0.4.0-alpha.1 Web page shows `sidebar.footer.action` (`pulse`), `shell.overlay` (`pulse`), `settings.section` (`pulse`) and `conversation.view` (`pulse-usage`) all with `active: true`.
+- **Host endpoints**: a separate, fresh, isolated DSH 0.4.0-alpha.1 home (minimal Web composition: `dsh-base` + `dsh-web-app` + `dsh-pulse`, empty session store) was started, signed in through its launch token, and answered: `GET /pulse/stats` → 200 (`schema: 4`, 30-day zero baseline); `GET /pulse/settings` → 200; `GET /pulse/pricing-card` → 200 (`ok: true`); `GET /pulse/balance` → 200 (`configured: false` with no key configured); `GET /pulse/quota` → 200 (empty `providers`); `GET /pulse/session?id=does-not-exist` → 404 JSON error.
+- **Optional tool package**: with `packages/dsh-pulse-usage-query` additionally installed in the same isolated instance, `usage_query` was registered in the 0.4.0-alpha.1 tool registry (`getRegistration("usage_query")` resolved, with its parameter schema, output schema, `render` and `execute`); a direct `{ window: "today" }` call returned the zero baseline (all four token counts 0, `costCny: null`, `hint: "full dashboard: /pulse"`). This is the separately versioned opt-in package, not part of the default bundle.
+- **Automated tests**: `npm test` passes after the change (14 suites). The host contract tests run against the `0.3.0-rc.2` seams pinned in the dev tree; the runtime checks above cover the real 0.4 host.
+- **Upgrade guides**: the entries relevant to the surfaces this plugin uses were checked from `v0.3.0-rc.2` through `v0.4.0-alpha.1` (settings, projection cache and session reads, workspace archive fields, `auxiliary-model` / Timeline events, Cordis associated service keys). The seams the plugin uses still exist on 0.4.0-alpha.1: `archivedSessionIds` is still on the workspace snapshot, and the Cordis `.` associated keys are still accepted by the runtime.
+
+### Not tested
+
+- **dsh-tui terminal face**: this run covered only the Web face; the `pulse-tui` row is disabled in the `web` profile by design, and 0.4.0-alpha.1 was not exercised inside a dsh-tui kernel. Its optional peer range remains `>=0.13.0 <0.17`.
+- **Other DSH versions**: earlier validation of 0.2.x / 0.3.x is still recorded in the history below and in the dev tree. Removing the gate is not a claim that every version was tested; other versions may work or may hit an undiscovered seam change.
+- **Full regression on real session data**: the isolated instance used an empty session store, so it verified loading, seam shape and the endpoint zero baseline. The main instance activated with existing history and completed its slot registrations, but this run did not click through every page or reconcile real bills or usage figures.
+- **Platforms other than Windows** were not tested this time.
+
+## Runtime auxiliary metering (the `llm/stream` bystander)
+
+When the host's `llm` service is present, dsh-pulse observes the global `llm/stream` waterfall: it reads only the last `usage` chunk of each stream and stores only numbers and identifiers (finish time, provider/model, the four token buckets, a truncated purpose, optional sessionId), aggregated by session / day / hour / model in its own `pulse_aux` storage domain. It stores no prompts, replies or tool content, never edits requests, never rewrites or delays returned chunks, and a failure in observation or persistence never affects a model call. The ledger is memory-first with debounced writes and flushes on fiber disposal; retention covers the widest stats window and caps the number of buckets.
+
+- **Only calls without an exact log bill are added**: main-loop requests (recognised by the live turn signal from `agent/request`, or the frozen loop-built request — not the copy-local WeakSet marker) and calls with purpose `compaction` or `session-title` are excluded. Calls with purpose `timeline-report`, an unknown purpose, or no purpose that are not the main loop are captured. Official title generation and the official `web_search` estimate path stay unchanged; server-side search uses raw `fetch`, not `ctx.llm`.
+- **Attribution**: a call is assigned to a session only when its caller put `sessionId` in `options`; otherwise it enters the global “Unattributed aux calls” bucket and is never guessed into a session. Unattributed entries contribute to day/window totals, models and cost at their real model rates; they do not appear in the hourly trend (kept only at full-day granularity), and a `root`-scoped family `/pulse/stats` payload never carries them.
+- **Limits**: only calls through `ctx.llm` while the bystander is active are observed; history is not backfilled, and raw HTTP/fetch calls that bypass DSH's LLM service are invisible. Without an `llm` service, or on older hosts without the `llm/stream` waterfall, the bystander is disabled and the log-only numbers remain. A frozen unknown request with a `sessionId`, no purpose, and a signal is conservatively excluded (undercounted rather than double-counted). A third-party auxiliary call without `sessionId` reaches the global real-model totals but cannot be attributed to a session or task. Statistics and cost still come from the session-log projection plus this single bystander ledger — there is no second metering system.
 
 ## Runtime degradation
 
@@ -72,7 +96,7 @@ The same package mounts as terminal face `dsh-pulse/tui` inside [dsh-tui](https:
 
 ## Historical generation notes
 
-**v0.6.0+ supports only dsh ≥ 0.2.0-rc.2 (Node ≥ 22.19); the 0.1.x line is retired.** v0.4.4 and earlier were verified on 0.1.5-rc.3 with plain classic registration; the v0.4.5 generation heuristic mis-routed the 0.1.5–0.1.6 classic line, and v0.6.0 replaced it with structural probing. The essentials:
+**Historical versions**: v0.6.0 through the published v0.7.0 declared the dsh host range `>=0.2.0-rc.2 <0.4` (Node ≥ 22.19); the current working tree has removed that gate — see [Version gate and test notes](#version-gate-and-test-notes). The 0.1.x line is retired. v0.4.4 and earlier were verified on 0.1.5-rc.3 with plain classic registration; the v0.4.5 generation heuristic mis-routed the 0.1.5–0.1.6 classic line, and v0.6.0 replaced it with structural probing. The essentials:
 
 - **Projection and cache**: since 0.1.2-rc the plugin walks the consumer ladder itself. On 0.2.x hosts, unseeded sessions use the zero-I/O `cachedSnapshot` row (explicit cut before 0.1.7, header identity after), otherwise `readSession` + synchronous `coldSnapshot`; on 0.3+ hosts it uses `sessionProjections.getProjectionsFromCache` and falls back to `sessionData.open(id, { mode: "read" })` + `getProjections(data)`, since the cache's value facades were removed.
 - **Settings**: both generations are probed by structure — a classic `SettingsProvider` (`register` arity ≥ 2) writes an independent namespace; 0.1.7+ hosts address the entry id with a version guard (stale writes 409). The host settings page consumes the plugin's schemastery `Config` directly, so field-level validation belongs to the host; the plugin's own floating settings page validates drafts by hand, deliberately.

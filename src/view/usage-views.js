@@ -11,6 +11,24 @@ import { EMPTY_MODEL_ROW, EMPTY_TOKENS, addTokens } from "../pricing/tokens.js";
 import { sessionModelRows, recordTokens } from "./session-views.js";
 
 /**
+ * Whether one record (a `sliceRecord` windowed record, or a host entry's
+ * `header`) names a REAL subagent. `parentSession` alone is not evidence —
+ * it also rides on side chains, rewinds and ordinary forks of history, whose
+ * usage must stay in their own session, not their parent's family. A record
+ * is a subagent when it says so (`subagent === true`, the windowed-record
+ * shape), when its header names the origin (`origin === "subagent"`), or —
+ * for older subagents that predate the origin field — when the origin is
+ * absent and a positive `delegationDepth` remains (ordinary forks carry 0).
+ */
+export function isSubagentRecord(record) {
+  if (record === null || typeof record !== "object") return false;
+  if (record.subagent === true) return true;
+  if (record.origin === "subagent") return true;
+  if ((record.origin === undefined || record.origin === null) && Number(record.delegationDepth) > 0) return true;
+  return false;
+}
+
+/**
  * One windowed session record as served by `/pulse/stats` (a `sliceRecord`
  * output of the host fold): per-day maps keyed `YYYY-MM-DD`, model maps
  * keyed by the composite `provider\u0000model`. Map values stay loose —
@@ -55,6 +73,9 @@ export function usageFamilyOf(sessions, rootId) {
   const byParent = new Map();
   for (const s of list) {
     if (s === null || typeof s !== "object") continue;
+    // Only real subagents fold into a family: a side/rewind/history fork's
+    // parentSession names ancestry, not delegation.
+    if (!isSubagentRecord(s)) continue;
     const parent = typeof s.parentSession === "string" ? s.parentSession : "";
     if (parent === "") continue;
     const arr = byParent.get(parent);

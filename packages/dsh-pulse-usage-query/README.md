@@ -21,10 +21,12 @@ insert:
 Requirements:
 
 - The `dsh-pulse` plugin itself must be mounted in the same profile (peer
-  dependency `dsh-pulse@0.7.0`): this tool reads its `pulseUsage`
+  dependency `dsh-pulse@0.7.1`): this tool reads its `pulseUsage`
   projections through dsh-pulse's own aggregation entry (`buildStats`) —
-  the same fold behind `/pulse/stats`.
-- A harness host with the tool registry (dsh `>=0.2.0-rc.2 <0.4`; the registration seam is recorded against the 0.2.1-alpha.5 host snapshot in `docs/seam-notes.md`).
+  the same fold behind `/pulse/stats`. No extra manual configuration is
+  needed: the pricing config follows the host plugin automatically (see
+  Data source & privacy posture below).
+- A harness host with the tool registry. dsh versions are not gated by this package: it was tested on DSH 0.4.0-alpha.1 (2026-12-24) — the row activates, `usage_query` registers and a direct `today` call returns the zero-usage baseline on an empty store. The original registration seam is recorded against the 0.2.1-alpha.5 host snapshot in `docs/seam-notes.md`.
 
 Once mounted, the tool is visible to **every** agent in the profile. That
 global model-visible surface is exactly why this capability ships as a
@@ -55,13 +57,36 @@ tokens matched no pricing rule).
 
 - **Data source:** dsh-pulse's aggregates only. The tool calls dsh-pulse's
   exported `buildStats` (bypassing HTTP) and prices through the same
-  estimator the dashboard uses, so answers cannot drift from the `/pulse`
-  views.
+  estimator the dashboard uses. The pricing config is dsh-pulse's live
+  `resolveConfig`, read through the `pulseRuntime` service the host plugin
+  provides (older main plugins without that service fall back to a read-only
+  lookup of the host `settings` "pulse" row, and finally to this package's
+  own config). With a live source available, `costEnabled`, custom pricing,
+  monthly providers and the fx rate follow the dashboard; the package's own
+  config is only the last resort. The tool itself writes nothing.
 - **No new storage:** the tool persists nothing; it reads the same session
   projections the dashboard reads.
-- **No new outbound traffic:** zero new egress of any kind (dsh-pulse's
-  manual `/pulse/update-check` remains the only outbound call either package
-  ever makes).
+- **No new outbound traffic:** the package itself adds zero egress of any
+  kind — dsh-pulse's four known outbound kinds (official balance,
+  subscription quota, the manual update check, the manual data-card pull)
+  are unaffected and nothing is added. Note the boundary that comes with
+  enabling the tool: once a response enters the model context (see below),
+  it travels with the session's normal model requests to the current model
+  provider.
+
+## Model visibility & context
+
+- Mounting registers `usage_query` on the tool registry, so its definition
+  appears in the available-tools list of **every agent in the profile**.
+- When a model calls it, the compact JSON response becomes that session's
+  tool result: it enters the model context, is sent to the current model
+  provider with the session's subsequent normal model requests, and is
+  usually persisted with the session log (host-dependent).
+- The content boundary is deliberately narrow: aggregate numbers plus short
+  identifiers (day strings, model ids, project labels) — never conversation
+  text, tool arguments or full cwd paths.
+- The package's own code makes no network requests; the transport above is
+  the host's existing model traffic, not new egress.
 - **Never returns conversation content:** responses carry aggregate numbers
   plus short identifiers (day strings, model ids, project labels). This is a
   structural guarantee, not a promise — `test/shape-test.mjs` fails on any

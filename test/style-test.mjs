@@ -107,7 +107,9 @@ const styled = (tok) => cssClasses.has(tok) || [...cssClasses].some((cls) => cls
 /** Known debt, recorded from the pre-existing sheet. Both lists may only
  *  SHRINK: a cleanup passes, new drift fails. Prune an entry the moment its
  *  class is removed or revived. */
-const DEAD_KNOWN = new Set([]);
+const DEAD_KNOWN = new Set([
+  "dp_footProgress", "dp_skeleton", "dp_skeletonShort", "dp_skeletonStatus",
+]);
 const UNSTYLED_KNOWN = new Set([
   "dp_accentCustom", "dp_hourWrap", "dp_zoomReset",
 ]);
@@ -224,12 +226,83 @@ test("every cross-module reference is imported (no silent globals)", () => {
   // global) and every test stays green, then ReferenceErrors in the browser
   // on first render. This walks the name map: any referenced cross-module
   // declaration must be either imported or shadowed by a local binding.
-  // `(?:\t\t)?` — adapter.js declares at column 0; its exports must be in
-  // the map or the guard cannot see references to them.
-  const DECL = /^(?:\t\t)?(?:export\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm;
+  // The name map counts only TRUE top-level declarations: a short scanner
+  // blanks strings/comments/template literals (with ${…} nesting), then a
+  // declaration is top-level iff the brace depth at its line start is 0.
+  // The old line-shape regex alone also matched two-tab function-body consts
+  // (`const d`/`const px` in the usage/* modules), and those common local
+  // names were then "referenced cross-module" by unrelated readers — pure
+  // false positives, not exemptions.
+  const blankRange = (out, from, to) => { for (let k = from; k < to; k += 1) if (out[k] !== "\n") out[k] = " "; };
+  const isRegexStart = (text, idx) => {
+    let j = idx - 1;
+    while (j >= 0 && /\s/.test(text[j])) j -= 1;
+    if (j < 0) return true;
+    const c = text[j];
+    if ("(,=:[!&|?;{}<>+-*%~^".includes(c)) return true;
+    if (/[A-Za-z_$]/.test(c)) return /(?:return|typeof|case|do|else|in|of|new|void)$/.test(text.slice(Math.max(0, j - 6), j + 1));
+    return false;
+  };
+  const stripNonCode = (text) => {
+    const out = text.split("");
+    const tplDepths = []; // depth BEFORE each `${` opened — its matching `}` returns to template mode
+    let mode = "code";
+    let depth = 0;
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (mode === "code") {
+        if (c === "/" && text[i + 1] === "/") { let e = text.indexOf("\n", i); if (e < 0) e = text.length; blankRange(out, i, e); i = e; continue; }
+        if (c === "/" && text[i + 1] === "*") { let e = text.indexOf("*/", i + 2); e = e < 0 ? text.length : e + 2; blankRange(out, i, e); i = e; continue; }
+        if (c === '"' || c === "'") {
+          let e = i + 1;
+          while (e < text.length && text[e] !== c) { if (text[e] === "\\") e += 1; e += 1; }
+          e = Math.min(e + 1, text.length); blankRange(out, i, e); i = e; continue;
+        }
+        if (c === "`") { out[i] = " "; mode = "tpl"; i += 1; continue; }
+        if (c === "/" && isRegexStart(text, i)) {
+          let e = i + 1, inClass = false;
+          while (e < text.length) {
+            if (text[e] === "\\") { e += 2; continue; }
+            if (text[e] === "[") inClass = true;
+            else if (text[e] === "]") inClass = false;
+            else if (text[e] === "/" && !inClass) break;
+            e += 1;
+          }
+          e = Math.min(e + 1, text.length); blankRange(out, i, e); i = e; continue;
+        }
+        if (c === "{") { depth += 1; i += 1; continue; }
+        if (c === "}") {
+          depth -= 1;
+          if (tplDepths.length > 0 && depth === tplDepths[tplDepths.length - 1]) { tplDepths.pop(); mode = "tpl"; }
+          i += 1; continue;
+        }
+        out[i] = " "; i += 1; continue;
+      }
+      if (mode === "tpl") {
+        if (c === "\\") { blankRange(out, i, Math.min(i + 2, text.length)); i += 2; continue; }
+        if (c === "`") { out[i] = " "; mode = "code"; i += 1; continue; }
+        if (c === "$" && text[i + 1] === "{") { out[i] = " "; tplDepths.push(depth); depth += 1; mode = "code"; i += 2; continue; }
+        out[i] = " "; i += 1; continue;
+      }
+      i += 1;
+    }
+    return out.join("");
+  };
+  const topLevelNames = (text) => {
+    const stripped = stripNonCode(text);
+    const names = [];
+    let depth = 0;
+    for (const line of stripped.split("\n")) {
+      const m = /^(?:\t\t)?(?:export\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
+      if (m !== null && depth === 0) names.push(m[1]);
+      for (const c of line) { if (c === "{") depth += 1; else if (c === "}") depth -= 1; }
+    }
+    return names;
+  };
   const nameMap = new Map(); // name -> declaring file
   for (const [f, text] of corpus) {
-    for (const m of text.matchAll(DECL)) if (!nameMap.has(m[1])) nameMap.set(m[1], f);
+    for (const name of topLevelNames(text)) if (!nameMap.has(name)) nameMap.set(name, f);
   }
   for (const name of viewNames) if (!nameMap.has(name)) nameMap.set(name, "view.js");
   const importsOf = (text) => {

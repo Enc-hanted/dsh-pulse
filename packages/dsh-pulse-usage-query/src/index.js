@@ -12,11 +12,16 @@
  * Every number the tool returns is folded by dsh-pulse's own aggregation
  * entry (`buildStats`, the same function behind `/pulse/stats`) and priced
  * by the same estimator the dashboard uses — so answers cannot drift from
- * the views. No new storage, no new outbound traffic, and never any
- * conversation content: aggregate numbers plus short identifiers only
- * (structurally enforced by test/shape-test.mjs).
+ * the views. Pricing knobs (costEnabled, custom pricing, monthly providers,
+ * fx) are read live from the host plugin's `pulseRuntime` service on every
+ * execution — with read-only fallbacks to the host `settings` "pulse" row
+ * (older main plugins) and finally to this package's own config — so tool
+ * answers match the dashboard without any manual configuration. The package
+ * itself adds no storage and no outbound traffic, and never any conversation
+ * content: aggregate numbers plus short identifiers only (structurally
+ * enforced by test/shape-test.mjs).
  *
- * Requires the `dsh-pulse` peer (0.7.0) to be mounted in the same profile:
+ * Requires the `dsh-pulse` peer (0.7.1) to be mounted in the same profile:
  * the fold reads its `pulseUsage` projections. In a host, the peer import is
  * resolved through the loader's linked-root interception of
  * `peerDependencies` names; the aggregation core itself (src/tool.js) stays
@@ -29,7 +34,7 @@
 import { buildStats } from "dsh-pulse";
 import { localDay, validDay } from "dsh-pulse/aggregate";
 import { costOf, recordTokens, sessionModelRows } from "dsh-pulse/view";
-import { usageQueryTool } from "./tool.js";
+import { createUsageConfigResolver, usageQueryTool } from "./tool.js";
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = "pulse-usage-query";
@@ -55,10 +60,12 @@ export const inject = [
  *
  * @param {object} ctx - plugin context carrying the injected services.
  * @param {object} [config] - deployment configuration (this package declares
- *   none; an empty config folds with dsh-pulse's official pricing defaults).
+ *   none; it is the last-resort fallback — each execution reads the host
+ *   plugin's live `pulseRuntime` config, falling back to the host `settings`
+ *   "pulse" row and then to this value).
  */
 export function apply(ctx, config = {}) {
-	const resolveConfig = () => config;
+	const resolveConfig = createUsageConfigResolver(ctx, config);
 	ctx.effect(() => ctx.tools.register(usageQueryTool({
 		buildStats, costOf, recordTokens, sessionModelRows, localDay, validDay,
 		ctx, resolveConfig,

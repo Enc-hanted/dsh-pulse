@@ -43,6 +43,8 @@ export async function serveStats(deps, req, res, pathname, url) {
     from: url.searchParams.get("from"),
     to: url.searchParams.get("to"),
     days: url.searchParams.get("days"),
+    // Optional family scope: only this session and its descendants are folded.
+    root: url.searchParams.get("root"),
   };
   if (req.method === "GET" && wantsProgressStream(req)) {
     res.writeHead(200, {

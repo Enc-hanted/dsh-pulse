@@ -1,5 +1,5 @@
 /**
- * Pointer drag bridge for the "＋ 打断点" button → plot drop target.
+ * Pointer drag bridge for the "断点" grab button → plot drop target.
  * A single bridge is shared by the active plot and its break-arm button; the
  * plot registers a target with previewAt/dropAt/cancelPreview and receives
  * client coordinates. No React state lives here, so dragging a guide across
@@ -10,6 +10,17 @@ export function createBreakDragBridge() {
 	const state = {
 		target: null, dragging: false, moved: false, pointerId: null,
 		startX: 0, startY: 0, suppressClick: false, suppressTimer: null,
+		el: null,
+	};
+	/** 防御式按压标记：fake element（无 setAttribute）安全 no-op。 */
+	const setAttr = (el, k, v) => { try { el?.setAttribute?.(k, v); } catch { /* fake element */ } };
+	const rmAttr = (el, k) => { try { el?.removeAttribute?.(k); } catch { /* fake element */ } };
+	const clearPress = () => {
+		const el = state.el;
+		state.el = null;
+		if (el === null || el === undefined) return;
+		rmAttr(el, "data-pressed");
+		rmAttr(el, "data-dragging");
 	};
 	const onKey = (e) => { if (e.key === "Escape") bridge.cancel(); };
 	const detachKey = () => {
@@ -36,6 +47,11 @@ export function createBreakDragBridge() {
 			state.pointerId = e.pointerId ?? null;
 			state.startX = Number(e.clientX) || 0;
 			state.startY = Number(e.clientY) || 0;
+			state.el = e.currentTarget ?? null;
+			if (state.el !== null) {
+				setAttr(state.el, "data-pressed", "true");
+				rmAttr(state.el, "data-dragging");
+			}
 			try { e.currentTarget?.setPointerCapture?.(e.pointerId); } catch { /* fake element in node */ }
 			try {
 				if (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("keydown", onKey);
@@ -48,12 +64,14 @@ export function createBreakDragBridge() {
 			const dy = (Number(e.clientY) || 0) - state.startY;
 			if (!state.moved && Math.hypot(dx, dy) < DRAG_PX) return;
 			state.moved = true;
+			if (state.el !== null) setAttr(state.el, "data-dragging", "true");
 			state.target?.previewAt?.(Number(e.clientX) || 0, Number(e.clientY) || 0);
 		},
 		end(e) {
 			if (!state.dragging) return;
 			const moved = state.moved;
 			state.dragging = false;
+			clearPress();
 			detachKey();
 			state.target?.cancelPreview?.();
 			if (moved) {
@@ -66,6 +84,7 @@ export function createBreakDragBridge() {
 			if (!state.dragging) return;
 			state.dragging = false;
 			state.moved = false;
+			clearPress();
 			detachKey();
 			state.target?.cancelPreview?.();
 		},

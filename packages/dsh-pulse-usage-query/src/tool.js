@@ -46,6 +46,88 @@ const HINT = "full dashboard: /pulse";
 const MAX_KEY_CHARS = 64;
 
 /**
+ * A non-null plain object (arrays are not a config shape here).
+ */
+const isConfigObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Build the live `resolveConfig` thunk the tool hands to `buildStats`.
+ *
+ * Priority per call:
+ *   1. the host plugin's `pulseRuntime` service — read fresh every call and
+ *      also tracked through a late-mount `ctx.inject` subscription (its
+ *      callback may fire synchronously; the fiber effect clears the
+ *      reference on teardown);
+ *   2. the host `settings` service — classic generation via `get("pulse")`,
+ *      forms generation via the `describe()` row with `ns === "pulse"`
+ *      (lazily fetched, so hosts without a settings service still load);
+ *   3. this package's own `config` (default `{}`).
+ *
+ * Any shape mismatch or throw at one level falls through to the next, and
+ * the helper only touches `ctx` — no `dsh-pulse` import — so plain node
+ * tests can drive it.
+ *
+ * @param {object} [ctx] - plugin context (optional `get`, optional `inject`).
+ * @param {object} [fallbackConfig] - the package's own apply config.
+ * @returns {() => object} the resolveConfig thunk for {@link usageQueryTool}.
+ */
+export function createUsageConfigResolver(ctx, fallbackConfig = {}) {
+	let runtime = null;
+	if (typeof ctx?.inject === "function") {
+		try {
+			ctx.inject(["pulseRuntime"], (rctx) => {
+				runtime = rctx?.pulseRuntime ?? null;
+				rctx.effect(() => () => { runtime = null; }, "pulse-usage-query: pulseRuntime fallback");
+			});
+		} catch {
+			runtime = null;
+		}
+	}
+	const fromRuntime = () => {
+		let current = runtime;
+		try {
+			const fresh = typeof ctx?.get === "function" ? ctx.get("pulseRuntime") : null;
+			if (fresh !== null && fresh !== undefined) current = fresh;
+		} catch {
+			// a hostile getter falls through to the subscription reference
+		}
+		if (!isConfigObject(current) || typeof current.resolveConfig !== "function") return undefined;
+		try {
+			const config = current.resolveConfig();
+			return isConfigObject(config) ? config : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const fromSettings = () => {
+		let settings;
+		try {
+			settings = typeof ctx?.get === "function" ? ctx.get("settings") : null;
+		} catch {
+			return undefined;
+		}
+		if (!isConfigObject(settings)) return undefined;
+		try {
+			if (typeof settings.register === "function" && settings.register.length >= 2
+				&& typeof settings.get === "function") {
+				const value = settings.get("pulse");
+				return isConfigObject(value) ? value : undefined;
+			}
+		} catch {
+			return undefined;
+		}
+		if (typeof settings.describe !== "function") return undefined;
+		try {
+			const row = settings.describe().find((entry) => entry?.ns === "pulse");
+			return isConfigObject(row?.value) ? row.value : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	return () => fromRuntime() ?? fromSettings() ?? fallbackConfig;
+}
+
+/**
  * Raw JSON Schema for the tool arguments. The registry projects exactly
  * `name`/`description`/`parameters` to the model, so the pairing and range
  * rules that the harness's enforced schema subset cannot express (it has no

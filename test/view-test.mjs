@@ -12,6 +12,7 @@ import {
   CURVE_IDLE_GAP_MS, CURVE_IDLE_MIN_MS, curveGaps, curveGapMap, curveIdleSpans, curveExpandToTurns,
 } from "../src/view.js";
 import { burnRateSpikes, loopFingerprints, detectAnomalies } from "../src/view/anomaly.js";
+import { isSubagentRecord } from "../src/view/usage-views.js";
 import { effectivePricing } from "../src/host/pricing-config.js";
 import { activeCurrency, applyDisplay, displayAmount, moneyParts, moneyCny } from "../src/view.js";
 
@@ -1768,8 +1769,31 @@ assert.equal(sameIdAmbiguous[0].sessions[0].cost.configured, true, "official wil
 
 // --- usage view helpers: family ancestry, family summary, turn blocks, treemap ----
 {
-  const calls = [{ id: "root", parentSession: null }, { id: "c1", parentSession: "root" }, { id: "c2", parentSession: "root" }, { id: "g1", parentSession: "c1" }, { id: "other", parentSession: "x" }];
-  assert.deepEqual(usageFamilyOf(calls, "root").map((r) => r.id), ["c1", "c2", "g1"], "descendants BFS, root excluded");
+  const calls = [
+    { id: "root", parentSession: null },
+    { id: "c1", parentSession: "root", subagent: true },
+    { id: "c2", parentSession: "root", origin: "subagent" },
+    { id: "g1", parentSession: "c1", subagent: true },
+    // an older subagent: no origin field, delegationDepth is the only tell
+    { id: "g2", parentSession: "c2", delegationDepth: 2 },
+    { id: "other", parentSession: "x", subagent: true },
+    // negatives: parentSession names ancestry, not delegation
+    { id: "side1", parentSession: "root", subagent: false, origin: "side" },
+    { id: "rewind1", parentSession: "root", subagent: false, origin: "rewind" },
+    { id: "fork1", parentSession: "root", subagent: false },
+    { id: "fork2", parentSession: "root", subagent: false, delegationDepth: 0 },
+  ];
+  assert.deepEqual(usageFamilyOf(calls, "root").map((r) => r.id), ["c1", "c2", "g1", "g2"],
+    "descendants BFS, root excluded; nested legacy subagents (depth, no origin) ride their parent's family");
+  for (const bad of ["side1", "rewind1", "fork1", "fork2"]) {
+    assert.equal(usageFamilyOf(calls, "root").some((r) => r.id === bad), false, `${bad}: a non-subagent child is not family`);
+  }
+  assert.equal(isSubagentRecord({ subagent: true }), true);
+  assert.equal(isSubagentRecord({ origin: "subagent", subagent: false }), true);
+  assert.equal(isSubagentRecord({ delegationDepth: 3 }), true, "no origin + positive depth = legacy subagent");
+  assert.equal(isSubagentRecord({ subagent: false, origin: "side", delegationDepth: 5 }), false, "an explicit non-subagent origin wins over depth");
+  assert.equal(isSubagentRecord({ subagent: false, origin: null, delegationDepth: 0 }), false);
+  assert.equal(isSubagentRecord(null), false);
   assert.deepEqual(usageFamilyOf(calls, "missing").map((r) => r.id), [], "no children, no rows");
   const sep = String.fromCharCode(0);
   const mk = `zai-coding-cn${sep}glm-5.3-flash`;
@@ -1979,6 +2003,81 @@ assert.equal(sameIdAmbiguous[0].sessions[0].cost.configured, true, "official wil
   assert.deepEqual(curveExpandToTurns(210, 290, turns), { from: 210, to: 290 }, "a range in the gap before a turn stays put");
   assert.deepEqual(curveExpandToTurns(350, 150, turns), { from: 100, to: 500 }, "reversed ranges are normalised before expanding");
   assert.deepEqual(curveExpandToTurns(0, 50, turns), { from: 0, to: 50 }, "a range with no overlapping turn passes through");
+}
+
+// --- buildView: unattributed observed aux (auxObserved) folding ----------------
+{
+  const opts = { granularity: "day", from: "2026-08-13", to: D, pricing: [], fx: {} };
+  const plain = buildView(sessions, opts);
+  // absent vs null (vs omitted entirely): the view must stay byte-identical
+  assert.deepEqual(buildView(sessions, { ...opts, auxObserved: null }), plain, "auxObserved null = nothing observed, output unchanged");
+  assert.deepEqual(buildView(sessions, { ...opts, auxObserved: undefined }), plain);
+  const RULE = { model: "deepseek-v4-pro", input: 4, cacheRead: 0.8, output: 16 };
+  const priced = { ...opts, pricing: [RULE] };
+  const plainPriced = buildView(sessions, priced);
+  const KEY = "zai-coding-cn\u0000deepseek-v4-pro";
+  const observed = {
+    modelsByDay: {
+      "2026-08-14": {
+        [KEY]: { input: 1000, output: 100, cacheRead: 200, cacheWrite: 0 },
+        "vendor\u0000mystery": { input: 50, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    },
+    tiersByDay: {
+      "2026-08-14": {
+        [KEY]: {
+          input: { peak: 1000, offpeak: 0 }, output: { peak: 100, offpeak: 0 },
+          cacheRead: { peak: 200, offpeak: 0 }, cacheWrite: { peak: 0, offpeak: 0 },
+        },
+      },
+    },
+    totals: { input: 1050, output: 100, cacheRead: 200, cacheWrite: 0, tokens: 1350 },
+  };
+  const merged = buildView(sessions, { ...priced, auxObserved: observed });
+  // totals grow by EXACTLY the observed four kinds
+  assert.equal(merged.totals.input, plainPriced.totals.input + 1050);
+  assert.equal(merged.totals.output, plainPriced.totals.output + 100);
+  assert.equal(merged.totals.cacheRead, plainPriced.totals.cacheRead + 200);
+  assert.equal(merged.totals.cacheWrite, plainPriced.totals.cacheWrite);
+  // sessions / turns / tool-calls / projects are never touched by observed usage
+  assert.equal(merged.totals.sessions, plainPriced.totals.sessions);
+  assert.equal(merged.totals.turns, plainPriced.totals.turns);
+  assert.equal(merged.totals.toolCalls, plainPriced.totals.toolCalls);
+  assert.deepEqual(merged.projects, plainPriced.projects);
+  // real model keys, real rows — never the web-search pseudo-model
+  const row = merged.models.find((m) => m.key === KEY);
+  assert.notEqual(row, undefined, "observed usage lands under its REAL model key");
+  assert.equal(row.input, 1000);
+  assert.equal(row.peak.input, 1000, "the observed tier split rides the model row");
+  assert.equal(merged.models.some((m) => m.key === AUX_MODEL_KEY), false, "no web-search pseudo-model is invented");
+  assert.equal(merged.knownModels.includes(KEY), true);
+  assert.equal(merged.knownModels.includes("vendor\u0000mystery"), true, "unpriced observed ids still join the model picker");
+  // day bucket + per-model matrix get the observed day tokens
+  assert.equal(merged.buckets[1].input, plainPriced.buckets[1].input + 1050, "the day bucket counts ALL observed tokens (unpriced included)");
+  assert.equal(merged.modelBuckets[1].get(KEY).input, 1000);
+  // cost: the priced row adds its own money (>0), the unpriced row is reported
+  assert.ok(merged.cost.total > plainPriced.cost.total, "priced observed usage adds cost");
+  const ruleDelta = merged.cost.total - plainPriced.cost.total;
+  assert.equal(merged.cost.unpriced.input, plainPriced.cost.unpriced.input + 50, "the unpriced observed id is counted, not priced");
+  assert.deepEqual(
+    { input: merged.auxObserved.input, output: merged.auxObserved.output, cacheRead: merged.auxObserved.cacheRead, cacheWrite: merged.auxObserved.cacheWrite, tokens: merged.auxObserved.tokens },
+    { input: 1050, output: 100, cacheRead: 200, cacheWrite: 0, tokens: 1350 },
+    "the returned summary carries only the observed usage's own tokens",
+  );
+  assert.ok(Math.abs(merged.auxObserved.cost - ruleDelta) < 5e-7, "…and its cost is exactly the window-cost delta (unpriced excluded)");
+  // model filter: unselected observed models contribute nothing at all
+  const filteredPlain = buildView(sessions, { ...priced, models: ["deepseek-v4-flash"] });
+  const filteredMerged = buildView(sessions, { ...priced, models: ["deepseek-v4-flash"], auxObserved: observed });
+  assert.deepEqual(filteredMerged.totals, filteredPlain.totals, "a fully filtered-out observed set leaves the totals untouched");
+  assert.equal(filteredMerged.auxObserved, undefined, "…and produces no summary");
+  // a matching filter DOES include the observed usage (bare-id semantics)
+  const proMerged = buildView(sessions, { ...priced, models: ["deepseek-v4-pro"], auxObserved: observed });
+  const proPlain = buildView(sessions, { ...priced, models: ["deepseek-v4-pro"] });
+  assert.equal(proMerged.totals.input, proPlain.totals.input + 1000, "a matching filter folds the observed row in");
+  // out-of-window observed days contribute nothing
+  const stale = buildView(sessions, { ...priced, auxObserved: { modelsByDay: { "2026-01-01": { [KEY]: { input: 9, output: 0, cacheRead: 0, cacheWrite: 0 } } }, tiersByDay: {}, totals: { input: 9, tokens: 9 } } });
+  assert.equal(stale.auxObserved, undefined, "out-of-window observed usage yields no summary");
+  assert.equal(stale.totals.input, plainPriced.totals.input);
 }
 
 console.log("view-test: all assertions passed");

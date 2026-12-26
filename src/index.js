@@ -34,6 +34,8 @@ import { createCardStore } from "./pricing/store.js";
 import { handlePricingCardRoute } from "./pricing/routes.js";
 import { createBalanceService } from "./balance-service.js";
 import { createQuotaService } from "./quota-service.js";
+import { createAuxLedger, setAuxLedger } from "./host/aux-ledger.js";
+import { attachAuxObserver } from "./host/llm-observer.js";
 
 
 /**
@@ -89,6 +91,8 @@ export const name = "pulse";
  * @property {any} [effect] - fiber-scoped effect ledger.
  * @property {any} [inject] - late service injector.
  * @property {(name: string, optional?: boolean) => any} [get] - service getter.
+ * @property {(name: string, service: any) => () => void} [provide] - service
+ *   provider (fiber-scoped; Cordis owns the disposer lifecycle).
  */
 
 /**
@@ -205,10 +209,32 @@ export function apply(ctx, config) {
   /** Track the `llm` service when present, for the settings editor's model
    *  catalog; absent services (profiles without an llm bundle) leave the
    *  editor on its usage-and-manual fallback rows. */
+  /** The precisely observed auxiliary-usage ledger (unique llm/stream
+   *  bystander): in-memory first, debounced storage-domain writes, prune on
+   *  record, restored from storage on the next apply. Absent storage
+   *  facility → pure in-memory degradation, no error. A freshly recorded
+   *  session-attributed entry must not sit behind a served TTL cache: the
+   *  hook drops that session's timeline cache and the served payload caches. */
+  const ledger = createAuxLedger({
+    ctx,
+    onRecord: (entry) => {
+      if (entry.sessionId !== undefined) sessionCache.delete(entry.sessionId);
+      invalidatePayload();
+    },
+  });
+  setAuxLedger(ledger);
+  ctx.effect(() => () => {
+    setAuxLedger(null);
+    void ledger.dispose();
+  }, "dsh-pulse: aux ledger lifecycle");
   let llmService = null;
   if (typeof ctx.inject === "function") {
     ctx.inject(["llm"], (lctx) => {
       llmService = lctx.llm ?? null;
+      // The LLM runtime bystander: precise usage of auxiliary calls through
+      // ctx.llm, into the aux ledger. attachAuxObserver is idempotent per
+      // context (WeakSet) — a re-fired inject callback cannot double-register.
+      try { attachAuxObserver(lctx, ledger); } catch { /* the observer is optional */ }
       lctx.effect(() => () => { llmService = null; }, "dsh-pulse: llm fallback");
     });
   }
@@ -248,6 +274,13 @@ export function apply(ctx, config) {
   // 的 helper 版 applyDisplay）：此前 569 行的裸 applyDisplay 与 572 行的重复
   // 调用是同一配置的连打，现在只保留 helper 里那一次。
   onSettingsChanged();
+  // 可选同 profile 的用量查询伴随包通过该只读服务读取与 /pulse
+  // 相同的实时配置：服务只暴露 resolveConfig 这一个方法，配置里没有原始凭据。
+  // 注册放在 seam 重新指向 resolveConfig 之后，thunk 每次调用都取最新值；
+  // ctx.provide 自带 fiber effect 生命周期，无需手动 save disposer。
+  if (typeof ctx.provide === "function") {
+    ctx.provide("pulseRuntime", { resolveConfig: () => resolveConfig() });
+  }
   /** The stored data-card override (import/pull) lives in the card store:
    *  it applies a stored card at boot (buildStats awaits `cardReady` so a
    *  cold first request never prices against the seed by race), and every

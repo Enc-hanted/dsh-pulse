@@ -138,7 +138,12 @@ function sanitizeQuotaSpecs(value) {
     try {
       const validated = validateProviderSpec(spec);
       if (!validated.routes.includes(route)) continue;
-      out[route] = validated;
+      // envKeys are stripped from EVERY custom spec: a saved spec must not
+      // smuggle ambient env names past the settings face (the data card's
+      // built-in specs keep theirs; a custom spec still resolves ITS OWN
+      // route's credential through the normal route bindings — the llm
+      // describe row's apiKeyEnv or the stored record — never via envKeys).
+      out[route] = { ...validated, envKeys: [] };
     } catch {
       // invalid custom specs stay inert, never break the settings face
     }

@@ -104,6 +104,15 @@ import { PULSE_PROGRESS_ACCEPT, readPulseResponse } from "../../progress.js";
 		export function useStatsProgress(key) {
 			return useSyncExternalStore(subscribeStatsProgress, () => getStatsProgress(key));
 		}
+		/** Request/cache identity of one stats read: the dashboard's window key
+		 *  (`from:to`) for a whole-corpus read, or a family-scoped key when a
+		 *  root session id is given. Progress entries, in-flight dedupe and the
+		 *  payload cache all key by this so a family read can never land in the
+		 *  dashboard's window slot. */
+		export function statsRequestKey(from, to, root = null) {
+			const rootId = typeof root === "string" && root !== "" ? root : null;
+			return rootId === null ? `${from}:${to}` : `family:${rootId}:${from}:${to}`;
+		}
 		export let statsRetry = null;
 		export function setStatsState(next) {
 			statsState = next;
@@ -151,20 +160,22 @@ import { PULSE_PROGRESS_ACCEPT, readPulseResponse } from "../../progress.js";
 		 *  footer's fetchStatsPayload — so the envelope shape can never drift
 		 *  between writers again (the footer once read a store-written entry as a
 		 *  sessionless body and silently showed zero tokens). */
-		function landStatsPayload(key, data) {
+		function landStatsPayload(key, data, { cache = true } = {}) {
 			// Schema 4 hosts add `corpusSessions` to the schema-3 payload;
 			// schemas 3 and 2 (previous releases) stay readable so a rolling
 			// upgrade never hard-fails on a version skew.
 			if (data?.schema !== 4 && data?.schema !== 3 && data?.schema !== 2) throw new Error("unexpected payload schema");
 			applyEchoedCard(data.card, data.cardOrigin);
 			applyDisplay(data.displayCurrency, data.fx?.usdToCny);
-			if (isCachable(data)) {
-				statsEmptyAttempts = 0;
-				payloadCache.delete(key);
-				payloadCache.set(key, { at: Date.now(), payload: data });
-				while (payloadCache.size > 4) payloadCache.delete(payloadCache.keys().next().value);
-			} else {
-				payloadCache.delete(key);
+			if (cache) {
+				if (isCachable(data)) {
+					statsEmptyAttempts = 0;
+					payloadCache.delete(key);
+					payloadCache.set(key, { at: Date.now(), payload: data });
+					while (payloadCache.size > 4) payloadCache.delete(payloadCache.keys().next().value);
+				} else {
+					payloadCache.delete(key);
+				}
 			}
 			return data;
 		}
@@ -172,19 +183,21 @@ import { PULSE_PROGRESS_ACCEPT, readPulseResponse } from "../../progress.js";
 		 *  lands through the same path as the store, without touching statsState
 		 *  (the always-mounted footer must not hijack the dashboard's window).
 		 *  Resolves the validated body; rejects on HTTP or schema failure. */
-		export function fetchStatsPayload(from, to) {
-			const key = `${from}:${to}`;
+		export function fetchStatsPayload(from, to, options = {}) {
+			const rootId = typeof options?.root === "string" && options.root !== "" ? options.root : null;
+			const key = statsRequestKey(from, to, rootId);
 			const existing = statsInflight.get(key);
 			if (existing !== undefined) return existing;
 			const onProgress = (progress) => publishStatsProgress(key, progress);
 			onProgress({ phase: "connecting" });
-			const flight = fetch(`/pulse/stats?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, {
+			const scope = rootId === null ? "" : `root=${encodeURIComponent(rootId)}&`;
+			const flight = fetch(`/pulse/stats?${scope}from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, {
 				credentials: "same-origin",
 				headers: { accept: PULSE_PROGRESS_ACCEPT },
 			}).then(async (res) => {
 				httpError(res);
 				return readPulseResponse(res, onProgress);
-			}).then((data) => landStatsPayload(key, data))
+			}).then((data) => landStatsPayload(key, data, { cache: rootId === null }))
 				.finally(() => {
 					statsInflight.delete(key);
 					publishStatsProgress(key, null);

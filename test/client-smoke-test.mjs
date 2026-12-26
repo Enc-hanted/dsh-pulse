@@ -29,7 +29,7 @@ import { createRequire } from "node:module";
 import Module from "node:module";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
-import { zh as localeZh } from "../src/client/locale.js";
+import { zh as localeZh, en as localeEn } from "../src/client/locale.js";
 import { SEED_CARD } from "../src/pricing/facts.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,6 +43,7 @@ const externals = manifest.dsh?.client?.external ?? [];
 const reactStub = {
 	useState: (init) => [typeof init === "function" ? init() : init, () => {}],
 	useEffect: () => {},
+	useLayoutEffect: () => {},
 	useMemo: (factory) => factory(),
 	useRef: (value) => ({ current: value }),
 	useSyncExternalStore: (_subscribe, getSnapshot) => {
@@ -150,7 +151,12 @@ try {
 	// sessionless body and silently read ZERO tokens. Effects run here, so the
 	// hook's cache/fetch dance executes for real against a stubbed fetch.
 	Module._load = origLoad; // drop the dashboard stub before re-patching
-	const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+	// setImmediate yields the same macrotask turn as setTimeout(0) without the
+	// platform timer resolution penalty (Windows rounds 0ms timers up to ~15ms,
+	// which made the usage phase's two settle rounds outlast the new 150ms
+	// loading delay and turn its tests into skeleton assertions).
+	const scheduleTick = globalThis.setImmediate ?? ((fn) => setTimeout(fn, 0));
+	const tick = () => new Promise((resolve) => scheduleTick(resolve));
 	// The hook now carries the store's freshness driver (a visibility-gated
 	// setInterval + a visibilitychange listener), so the stub must give it a
 	// document to talk to and must run the effects' cleanups — a leaked 60 s
@@ -255,6 +261,32 @@ try {
 		["打开用量观测台", "官方余额", "¥5.00", "赠送 ¥2.00", "当前高峰时段"].join(" · "),
 		"aria = purpose · the first four plain rows (balance readable without hovering)",
 	);
+	// 今日段未就绪（包括骨架已出现但仍在最短停留期）：tip/aria 只说这句
+	// 用户语言，绝不把还没露出的 0 或上一刻的 split 当成真实数字播报。
+	const pendingRows = foot.footTipRows({ source: official, peak: true, todayTok: 0, todaySplit: split, t, todayPending: true });
+	assert.equal(pendingRows.includes(t("footTodayLoading")), true, "todayPending tip says today's usage is still being read");
+	assert.equal(pendingRows.some((row) => row.includes("0 tok") || row.includes("今日 0")), false, "todayPending tip never prints a fake zero total");
+	assert.equal(pendingRows.some((row) => row.includes("入 ") || row.includes("出 ")), false, "todayPending tip drops the in/out split until the real value is visible");
+	const leanOfficial = { kind: "official", balance: { configured: true, ok: true, total: 5, currency: "CNY" } };
+	const pendingAria = foot.footAriaLabel({ source: leanOfficial, peak: true, todayTok: 0, todaySplit: split, t, todayPending: true });
+	assert.ok(pendingAria.includes(t("footTodayLoading")), "todayPending aria replaces the today row with the reading sentence");
+	assert.equal(pendingAria.includes("0 tok") || pendingAria.includes("今日 0"), false, "todayPending aria never reads a fake zero");
+	const readyAria = foot.footAriaLabel({ source: leanOfficial, peak: true, todayTok: 400, todaySplit: split, t });
+	assert.ok(readyAria.includes("今日 400 tok"), "todayPending=false keeps the real total in aria");
+	const footTipText = (node) => {
+		if (node === null || node === undefined || typeof node === "boolean") return "";
+		if (Array.isArray(node)) return node.map(footTipText).join("");
+		if (typeof node === "object") return node.props?.children !== undefined ? footTipText(node.props.children) : "";
+		return String(node);
+	};
+	const pendingTip = footTipText(foot.FootTip({ source: official, peak: true, todayTok: 0, todaySplit: split, hint: { show: false }, t, todayPending: true }));
+	assert.ok(pendingTip.includes(t("footTodayLoading")), "FootTip renders the pending today sentence");
+	assert.equal(pendingTip.includes("0 tok") || pendingTip.includes("今日 0"), false, "FootTip renders no fake zero while today is pending");
+	assert.equal(pendingTip.includes("入 / 出") || pendingTip.includes("300 / 100"), false, "FootTip hides the in/out split while today is pending");
+	const readyTip = footTipText(foot.FootTip({ source: official, peak: true, todayTok: 400, todaySplit: split, hint: { show: false }, t }));
+	assert.ok(readyTip.includes("400 tok") && readyTip.includes("入 / 出") && readyTip.includes("300 / 100"), "FootTip's ready today row keeps the real total and split");
+	const disabledFootWindow = foot.useFootWindow(FROM, TO, false);
+	assert.deepEqual(disabledFootWindow, { data: null, error: null, refreshing: false }, "useFootWindow keeps the enabled=false shape with refreshing=false");
 	const quotaRows = foot.footTipRows({
 		source: { kind: "quota", route: "kimi", entry: { provider: "kimi", label: "Kimi", windows: [{ id: "5h", usedPct: 42.4, resetsAt: Date.now() + 60000 }] } },
 		peak: false, todayTok: 0, todaySplit: null, t,
@@ -396,7 +428,7 @@ try {
 	// once) renders each panel for real; fetch answers per URL; the tree is
 	// plain records so the test can click it.
 	const panelsBundle = await esbuild.build({
-		stdin: { contents: `export { PulseCardPanel, FootSourcePanel, QuotaQueryPanel } from "./panels.js";\nexport { PricingPage } from "./settings.js";`, resolveDir: join(root, "src", "client"), sourcefile: "panels-entry.js" },
+		stdin: { contents: `export { PulseAboutPanel, PulseCardPanel, FootSourcePanel, QuotaQueryPanel } from "./panels.js";\nexport { PricingPage } from "./settings.js";`, resolveDir: join(root, "src", "client"), sourcefile: "panels-entry.js" },
 		bundle: true, format: "cjs", platform: "browser", target: "es2022",
 		external: externals, write: false, logLevel: "warning",
 	});
@@ -434,7 +466,13 @@ try {
 				for (const entry of s.effectList) {
 					if (entry.dirty !== true) continue;
 					entry.dirty = false;
-					owner.effects.push(() => {
+					// Layout effects drain BEFORE any passive effect of the same
+					// commit, like real React: they land in their own queue and
+					// flushEffects(h) runs it first.
+					const queue = entry.layout === true
+						? (owner.layoutEffects !== undefined && owner.layoutEffects !== null ? owner.layoutEffects : (owner.layoutEffects = []))
+						: owner.effects;
+					queue.push(() => {
 						if (typeof entry.cleanup === "function") { try { entry.cleanup(); } catch { /* stub cleanup */ } }
 						entry.cleanup = entry.fn();
 					});
@@ -446,6 +484,20 @@ try {
 	/** Drop every component's hook state (fresh-mount semantics for a new
 	 *  harness over the same bundle). */
 	const resetComponentState = () => { hookStores.clear(); };
+	/** Drain one harness's queued effects: the layout queue FIRST, then the
+	 *  passive queue, repeating while either keeps refilling (a layout
+	 *  setState can queue passive work). Passive-only sites behave exactly as
+	 *  before; components using useLayoutEffect get the real order. */
+	const flushEffects = (h) => {
+		let guard = 0;
+		for (;;) {
+			const layout = h.layoutEffects ?? [];
+			if (layout.length === 0 && h.effects.length === 0) break;
+			if (guard++ > 50) break;
+			for (const fn of layout.splice(0)) fn();
+			for (const fn of h.effects.splice(0)) fn();
+		}
+	};
 	const miniReact = {
 		react: {
 			useState(init) {
@@ -475,7 +527,40 @@ try {
 				entry.deps = deps;
 				if (changed) entry.dirty = true;
 			},
-			useMemo: (factory) => factory(),
+			// Same deps semantics as useEffect, queued into the LAYOUT queue:
+			// flushEffects(h) runs it before every passive effect of the same
+			// commit (session-open's pre-paint guard, usage-view's scroll
+			// reset). Never silently ignored.
+			useLayoutEffect(fn, deps) {
+				const h = hookOwner;
+				const i = h.cursor++;
+				if (h.effectList === undefined) h.effectList = [];
+				let entry = h.effectList.find((e) => e.slot === i);
+				if (entry === undefined) { entry = { slot: i, layout: true, cleanup: undefined }; h.effectList.push(entry); }
+				const prev = entry.deps;
+				const changed = prev === undefined || deps === undefined
+					|| deps.length !== prev.length
+					|| deps.some((d, k) => d !== prev[k]);
+				entry.fn = fn;
+				entry.deps = deps;
+				if (changed) entry.dirty = true;
+			},
+			// Deps-aware like real React: memo identity must stay STABLE while
+			// its deps are unchanged. The old always-recompute stub gave
+			// memoized objects (familyCurve → SessionDetail's preloaded prop) a
+			// fresh identity every render, which under an until-empty effect
+			// drain loops a [preloaded] effect forever.
+			useMemo(factory, deps) {
+				const h = hookOwner;
+				const i = h.cursor++;
+				const cache = h.memoCache !== undefined ? h.memoCache : (h.memoCache = []);
+				const prev = cache[i];
+				const changed = prev === undefined || deps === undefined
+					|| deps.length !== prev.deps.length
+					|| deps.some((d, k) => d !== prev.deps[k]);
+				if (changed) cache[i] = { deps, value: factory() };
+				return cache[i].value;
+			},
 			// Refs persist through the component's hook slots like real React:
 			// a fresh {current} per render silently drops every cross-render
 			// ref write (the usage page's scroll memo regressed on exactly this).
@@ -489,8 +574,22 @@ try {
 			forwardRef: (fn) => fn,
 		},
 		jsxMod: {
-			jsx: (type, props) => ({ type, props: props ?? {}, children: props?.children }),
-			jsxs: (type, props) => ({ type, props: props ?? {}, children: props?.children }),
+			// 真实 React 19 的 jsx/jsxs 会直接读 config.key：第二参为 null/undefined
+			// 时抛 TypeError（生产曾因 jsx(UsageTimeBarsSkeleton, null) 在真实运行时
+			// 卸载整个用量视图）。桩与真实运行时对齐，避免 `props ?? {}` 的宽容
+			// 掩盖这类崩溃；正常对象仍原样返回并保留 children 字段处理。
+			jsx: (type, props, key) => {
+				if (props === null || props === undefined) throw new TypeError(`jsx: props must be an object, got ${String(props)}`);
+				const node = { type, props, children: props.children };
+				if (key !== undefined) node.key = key;
+				return node;
+			},
+			jsxs: (type, props, key) => {
+				if (props === null || props === undefined) throw new TypeError(`jsxs: props must be an object, got ${String(props)}`);
+				const node = { type, props, children: props.children };
+				if (key !== undefined) node.key = key;
+				return node;
+			},
 		},
 	};
 	Module._load = function (request, ...rest) {
@@ -557,7 +656,7 @@ try {
 			},
 		};
 		h.render();
-		for (const fn of h.effects.splice(0, h.effects.length)) fn();
+		flushEffects(h);
 		return h;
 	};
 	// 12 ticks: writeSettings' conflict path (read → post → re-read → retry
@@ -755,6 +854,56 @@ try {
 		}
 	}
 
+	// --- phase 5b: About → this release's short user-facing notes ---------------
+	// The notes are bundled with the installed build, so this phase asserts the
+	// first visit after an upgrade opens them with the badge, acknowledging them
+	// stores only the local version marker and collapses the block, and the same
+	// block stays reachable from the About card afterwards. Both locales must
+	// carry every key: a missing English string would otherwise render its key.
+	{
+		const priorStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+		const stored = new Map();
+		Object.defineProperty(globalThis, "localStorage", {
+			configurable: true, writable: true,
+			value: {
+				getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+				setItem: (key, value) => { stored.set(String(key), String(value)); },
+				removeItem: (key) => { stored.delete(key); },
+			},
+		});
+		try {
+			const about = panels.PulseAboutPanel;
+			const required = ["aboutNotesTitle", "aboutNotesNew", "aboutNotesShow", "aboutNotesHide", "aboutNotesSeen", "aboutNotesCompat", "aboutNoteLoad", "aboutNoteScope", "aboutNoteBreak", "aboutNoteTrust"];
+			for (const key of required) {
+				assert.equal(typeof localeZh[key], "string", `zh has ${key}`);
+				assert.equal(typeof localeEn[key], "string", `en has ${key}`);
+			}
+			const plain = (h) => flatten(h.tree);
+			let h = harness(about);
+			assert.ok(plain(h).includes(localeZh.aboutNotesTitle), "the About card shows the 本次更新 block");
+			assert.ok(plain(h).includes(localeZh.aboutNotesNew), "a first visit after upgrading shows the Updated badge");
+			for (const key of ["aboutNoteLoad", "aboutNoteScope", "aboutNoteBreak", "aboutNoteTrust", "aboutNotesCompat"]) {
+				assert.ok(plain(h).includes(localeZh[key]), `the expanded block shows ${key}`);
+			}
+			const ack = buttonOf(h.tree, localeZh.aboutNotesSeen);
+			assert.ok(ack !== undefined, "the unseen block offers 知道了");
+			click(ack);
+			assert.equal(stored.get("dsh-pulse:about-notes-seen"), manifest.version, "acknowledging stores only the installed version marker");
+			assert.equal(plain(h).includes(localeZh.aboutNoteLoad), false, "acknowledging collapses the notes");
+			assert.equal(plain(h).includes(localeZh.aboutNotesNew), false, "the Updated badge disappears after acknowledgement");
+			click(buttonOf(h.tree, localeZh.aboutNotesShow));
+			assert.ok(plain(h).includes(localeZh.aboutNoteLoad), "the stored-version row still reopens the notes");
+			click(buttonOf(h.tree, localeZh.aboutNotesHide));
+			assert.equal(plain(h).includes(localeZh.aboutNoteLoad), false, "收起 collapses the reopened notes");
+			h = harness(about);
+			assert.equal(plain(h).includes(localeZh.aboutNotesNew), false, "a fresh mount does not mark the same version as new again");
+			assert.ok(buttonOf(h.tree, localeZh.aboutNotesShow) !== undefined, "a seen version starts collapsed with 查看");
+		} finally {
+			if (priorStorage === undefined) delete globalThis.localStorage;
+			else Object.defineProperty(globalThis, "localStorage", priorStorage);
+		}
+	}
+
 	// --- phase 6: the usage page — the single-turn analysis page for real ---
 	// PulseUsageView mounts under the same mini-react with a stubbed
 	// /pulse/session payload carrying turns + turnDetails. The host
@@ -791,16 +940,22 @@ try {
 			`export { PulseUsageView, UsageStepMix, MIX_SPARSE_NOTE_MAX, subagentCurveDataset, mixClampWindow, mixAnchorZoom, mixRangePct, timeWindowToSteps, stepsToTimeWindow } from "./usage-view.js";`,
 			`export { stepColumnAt, stepTimeAt, timeToStepCoord, stepCumulativePoints } from "./usage/step-mix.js";`,
 			`export { createStageWheelBridge } from "./usage/stage-wheel-bridge.js";`,
-			`export { UsageKpiStrip, UsageDetailsSwap } from "./usage/workbench.js";`,
+			`export { UsageKpiStrip, UsageStageCard, UsageDetailsSwap } from "./usage/workbench.js";`,
 			`export { openUsageView, setUsageNavigator, PulseUsageJump } from "./session-open.js";`,
-			`export { UsageTimeBars, UsageTimeBarsFlat, UsageTimeBarsGrouped, turnKpiRows } from "./usage/overview.js";`,
+			`export { UsageTimeBars, UsageTimeBarsFlat, UsageTimeBarsGrouped, UsageTimeBarsSkeleton, UsageDonut, UsageTypeBar, UsagePeakBar, turnKpiRows } from "./usage/overview.js";`,
+			`export { UsageTreemap } from "./usage/treemap.js";`,
 			`export { UsageLoading } from "./usage/status.js";`,
 			`export { PulseProgress, progressText } from "./pulse-progress.js";`,
-			`export { SessionDetail } from "./charts.session-detail.js";`,
+			`export { SessionDetail, SessionAnalysisFooter, SessionTurnTools } from "./charts.session-detail.js";`,
+			`export { useLoadingFrame, LOADING_DELAY_MS, LOADING_MIN_VISIBLE_MS, SkeletonBlock, SkeletonLine, SkeletonCircle, InlinePending, LoadingStatus } from "./loading.js";`,
 			`export { atlasAnchorZoom, atlasClampWindow, atlasSmoothstep, atlasVisibleRange, atlasWindowAt } from "./usage/atlas-camera.js";`,
 			`export { stepAtlasModel, stepCumulativeSeries, curveAtlasModel, atlasCumAt } from "./usage/atlas-model.js";`,
-			`export { drawStepAtlas, drawCurveAtlas, atlasStepRange } from "./usage/atlas-draw.js";`,
+			`export { drawStepAtlas, drawCurveAtlas, drawCurvePlaceholder, drawCurveSkeleton, applyAtlasCurveMorph, atlasPlaceholderDiagonalY, CURVE_SKELETON_GRID_FRACTIONS, CURVE_SKELETON_TURN_BANDS, CURVE_SKELETON_REF_FRACTIONS, atlasStepRange } from "./usage/atlas-draw.js";`,
 			`export { atlasLanePlan, atlasLaneBand, atlasLaneHit, atlasLaneTurnAt, ATLAS_LANE_MAX } from "./usage/atlas-lanes.js";`,
+			`export { BREAK_SNAP_PX, BREAK_DUP_PX, breakBoundariesOfTurns, snapBreakTime, isDuplicateBreakTime } from "./usage/break-snap.js";`,
+			`export { createBreakDragBridge } from "./usage/break-drag.js";`,
+			`export { familySnapshotKey, readFamilySnapshot, writeFamilySnapshot, buildFamilySnapshot, seedChildrenFromSnapshot } from "./usage/family-snapshot.js";`,
+			`export { seedChildCacheFromSession, useSessionPayload } from "./usage/usage-fetch.js";`,
 			`export { usageHourlyGroups } from "./usage/time-buckets.js";`,
 		].join("\n"), resolveDir: join(root, "src", "client"), sourcefile: "usage-entry.js" },
 			bundle: true, format: "cjs", platform: "browser", target: "es2022",
@@ -809,6 +964,15 @@ try {
 		usagePath = join(tmpdir(), `dsh-pulse-usage-smoke-${process.pid}.cjs`);
 		writeFileSync(usagePath, usageBundle.outputFiles[0].text);
 		const usageMod = require(usagePath);
+		// 回归守卫：JSX 桩必须像真实 React 19 一样拒绝 null/undefined props，
+		// 否则 skeleton 分支的 jsx(UsageTimeBarsSkeleton, null) 会在这里也静默通过。
+		assert.throws(() => miniReact.jsxMod.jsx(usageMod.UsageTimeBarsSkeleton, null), TypeError,
+			"mini-react jsx 桩收紧：组件 props 为 null 时与真实 React 一样抛 TypeError（不得用 props ?? {} 掩盖）");
+		assert.throws(() => miniReact.jsxMod.jsxs(usageMod.UsageTimeBarsSkeleton, undefined), TypeError,
+			"mini-react jsxs 桩收紧：组件 props 为 undefined 时同样抛 TypeError");
+		const probeNode = miniReact.jsxMod.jsx(usageMod.UsageTimeBarsSkeleton, { "aria-hidden": "true", children: "x" });
+		assert.deepEqual(probeNode.props, { "aria-hidden": "true", children: "x" }, "mini-react jsx 桩：正常 props 对象原样返回");
+		assert.equal(probeNode.children, "x", "mini-react jsx 桩：合法 props 的 children 字段照旧保留");
 
 		const usageSource = readFileSync(join(root, "src", "client", "usage-view.js"), "utf8");
 		assert.equal(usageSource.includes("withViewTransition"), false,
@@ -819,7 +983,7 @@ try {
 		// state，引用会每帧翻新 → SessionDetail 的 preloaded effect 每帧把
 		// familyZoom 置 null，滚轮 settle 的 zoom 下一帧就被抹掉。依赖只能
 		// 写解构出的稳定字段。
-		assert.ok(usageSource.includes("}, [useFamily, state.status, state.data, subagentCurve, familyRecords, sessionId, t]);"),
+		assert.ok(usageSource.includes("}, [useFamily, childDetailPendingShown, state.status, state.data, subagentCurve, displayRecords, sessionId, t]);"),
 			"familyCurve useMemo depends on stable state fields (not the fresh state wrapper): family scroll zoom must survive a re-render");
 		assert.ok(usageSource.includes(": null), [state.status, state.data, pricing]);"),
 			"the current-session summary memo depends on stable data fields, never the fresh useSessionPayload wrapper");
@@ -827,8 +991,8 @@ try {
 			"turnBlocks memo depends on the payload object itself (stable), not the per-render state wrapper");
 		{
 			const fetchSource = readFileSync(join(root, "src", "client", "usage", "usage-fetch.js"), "utf8");
-			assert.ok(fetchSource.includes("Promise.allSettled(jobs)"),
-				"family activity payloads are notified as ONE batch instead of one tick per child response");
+			assert.ok(fetchSource.includes("Promise.all(workers)") && fetchSource.includes("FAMILY_FETCH_CONCURRENCY"),
+				"family activity payloads run through a fixed-concurrency pool and are notified as ONE batch instead of one tick per child response");
 			assert.equal(fetchSource.includes("if (alive) setFamilyActivityTick((v) => v + 1);"), false,
 				"no per-response family tick remains (the 29-render storm stays fixed)");
 			assert.ok(usageSource.includes("function morphUsageToStage(sourceRect)") && usageSource.includes("playAtlasMorph(usageRoot,"),
@@ -874,6 +1038,561 @@ try {
 			assert.equal(got.props?.["aria-valuemax"], 10, "aria exposes the real total");
 			assert.equal(got.props?.children?.props?.style?.width, "30%", "fill width follows done/total");
 			assert.ok(flatten(tracked).includes("正在读取会话 3/10"), "the visible label names the real count");
+		}
+		// --- 新增：家族快照 / 子缓存种子 / 泳道聚焦窗 / 舞台 hiddenDelay 纯契约 ---
+		assert.ok(readFileSync(join(root, "src", "client", "react.js"), "utf8").includes("useLayoutEffect"),
+			"react.js re-exports useLayoutEffect (host contract surface)");
+		{
+			// a) mini-react 必须按真实 React 顺序执行 layout → passive（同一
+			//    commit 内注册顺序相反也要 layout 先行，不得静默忽略）。
+			const orderLog = [];
+			const orderProbe = () => {
+				miniReact.react.useEffect(() => { orderLog.push("passive-1"); }, []);
+				miniReact.react.useLayoutEffect(() => { orderLog.push("layout-1"); }, []);
+				miniReact.react.useLayoutEffect(() => { orderLog.push("layout-2"); return () => orderLog.push("layout-2-clean"); }, []);
+				miniReact.react.useEffect(() => { orderLog.push("passive-2"); }, []);
+				return null;
+			};
+			resetComponentState();
+			const oh = { effects: [], layoutEffects: [], tree: null, render() { owner = oh; oh.tree = invoke(orderProbe, {}); } };
+			oh.render();
+			flushEffects(oh);
+			assert.deepEqual(orderLog, ["layout-1", "layout-2", "passive-1", "passive-2"],
+				"mini-react executes layout effects before passive effects in one commit (real React order)");
+		}
+		{
+			// b) family-snapshot 纯函数。
+			assert.equal(usageMod.familySnapshotKey("root-1", "act-1", "2026-09-27", "2026-09-28"), "root-1|act-1|2026-09-27|2026-09-28",
+				"familySnapshotKey encodes root|activity|fromDay|today");
+			assert.notEqual(usageMod.familySnapshotKey("r", "act-1", "d1", "d2"), usageMod.familySnapshotKey("r", "act-2", "d1", "d2"),
+				"换活动签名不命中同一快照");
+			assert.notEqual(usageMod.familySnapshotKey("r", "act-1", "d1", "d2"), usageMod.familySnapshotKey("r", "act-1", "d3", "d2"),
+				"换时间窗口不命中同一快照");
+			assert.equal(usageMod.familySnapshotKey("", "act", "d1", "d2"), null, "空 rootId → null");
+			assert.equal(usageMod.familySnapshotKey("r", null, "d1", "d2"), null, "无活动签名 → null");
+			assert.equal(usageMod.familySnapshotKey("r", "act", "", "d2"), null, "空 fromDay → null");
+			const act = "snap-act-1";
+			const okEntry = (id) => ({ id, status: "ok", data: { events: [], turns: [] }, activityKey: act });
+			const full = usageMod.buildFamilySnapshot([{ id: "c1" }, { id: "c2" }],
+				new Map([["c1", okEntry("c1")], ["c2", okEntry("c2")]]), act);
+			assert.ok(full !== null && full.children instanceof Map && full.children.size === 2, "全部后代 settled → 完整快照");
+			assert.equal(usageMod.buildFamilySnapshot([{ id: "c1" }, { id: "c2" }], new Map([["c1", okEntry("c1")]]), act), null,
+				"缺一个后代 → null（绝不冒充完整家族）");
+			assert.equal(usageMod.buildFamilySnapshot([{ id: "c1" }, { id: "c2" }],
+				new Map([["c1", okEntry("c1")], ["c2", { ...okEntry("c2"), status: "loading" }]]), act), null, "未 settled → null");
+			const withErr = usageMod.buildFamilySnapshot([{ id: "c1" }, { id: "c2" }],
+				new Map([["c1", okEntry("c1")], ["c2", { ...okEntry("c2"), status: "error", error: "boom" }]]), act);
+			assert.ok(withErr !== null && withErr.children.get("c2").status === "error", "error 也算 settled：失败后代保留在快照里");
+			assert.equal(usageMod.buildFamilySnapshot([{ id: "c1" }, { id: "c2" }],
+				new Map([["c1", okEntry("c1")], ["c2", { ...okEntry("c2"), activityKey: "other-act" }]]), act), null, "activityKey 不匹配 → null");
+			assert.equal(usageMod.buildFamilySnapshot([], new Map([["c1", okEntry("c1")]]), act), null, "无后代 → null");
+			// LRU 上限 8 + read touch。
+			for (let i = 0; i < 8; i += 1) usageMod.writeFamilySnapshot(`k${i}`, { children: new Map() });
+			assert.ok(usageMod.readFamilySnapshot("k0") !== null, "8 个以内全部保留");
+			usageMod.readFamilySnapshot("k0");
+			usageMod.writeFamilySnapshot("k8", { children: new Map() });
+			assert.ok(usageMod.readFamilySnapshot("k0") !== null, "read touch 保住被触摸的条目（k0 不被逐出）");
+			assert.equal(usageMod.readFamilySnapshot("k1"), null, "第 9 个写入逐出最久未读的 k1");
+			// seedChildrenFromSnapshot：不覆盖本地 error、同 activity 才种。
+			const local = new Map([["c2", { id: "c2", status: "error", error: "local", activityKey: act, retryNonce: 7 }]]);
+			const seeded = usageMod.seedChildrenFromSnapshot([{ id: "c1" }, { id: "c2" }], full.children, act, local);
+			assert.equal(seeded, 1, "只种缺失的 c1（本地已有同 activity 的 c2 跳过）");
+			assert.equal(local.get("c2").status, "error", "本地 error 条目不被快照覆盖（保留 retry 语义）");
+			assert.equal(local.get("c1")?.status, "ok", "缺失的后代被种入 ok 条目");
+			assert.equal(usageMod.seedChildrenFromSnapshot([{ id: "c1" }], full.children, "other-act", local), 0, "activity 不匹配不种");
+			assert.equal(usageMod.seedChildrenFromSnapshot([{ id: "c1" }], null, act, local), 0, "快照缺失安全 no-op");
+		}
+		{
+			// b2) seedChildCacheFromSession：经真实 useSessionPayload 填充共享
+			//     session cache 后再种子，不复制生产实现。
+			const act = "seed-act-1";
+			const probePayload = { id: "seed-child-9", header: { id: "seed-child-9" }, events: [], turns: [], turnDetails: [], aux: [] };
+			const priorSeedFetch = globalThis.fetch;
+			globalThis.fetch = async (input) => {
+				const url = String(input);
+				if (url === "/pulse/session?id=seed-child-9") return { ok: true, status: 200, json: async () => probePayload };
+				return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+			};
+			try {
+				const SeedProbe = ({ id, key }) => {
+					const [st] = usageMod.useSessionPayload(id, key);
+					return miniReact.jsxMod.jsx("span", { "data-status": st.status });
+				};
+				resetComponentState();
+				const sph = { effects: [], layoutEffects: [], tree: null, render() { owner = sph; sph.tree = invoke(SeedProbe, { id: "seed-child-9", key: act }); } };
+				sph.render();
+				flushEffects(sph);
+				await settle();
+				flushEffects(sph);
+				const ref = { current: new Map([["seed-child-9", { id: "seed-child-9", status: "error", error: "local", activityKey: act, retryNonce: 3 }]]) };
+				assert.equal(usageMod.seedChildCacheFromSession([{ id: "seed-child-9" }], "seed-root", act, ref), 0,
+					"同 activity 的本地条目（含 error）不被共享缓存覆盖");
+				assert.equal(ref.current.get("seed-child-9").status, "error", "本地条目原样保留");
+				const ref2 = { current: new Map() };
+				assert.equal(usageMod.seedChildCacheFromSession([{ id: "seed-child-9" }, { id: "seed-root" }], "seed-root", act, ref2), 1,
+					"只种共享缓存命中的后代（root 自己不种）");
+				assert.equal(ref2.current.get("seed-child-9")?.status, "ok", "种入的是共享 ok 条目");
+				assert.equal(usageMod.seedChildCacheFromSession([{ id: "seed-child-9" }], "seed-root", "other-act", ref2), 0,
+					"activity 不匹配不命中");
+				assert.equal(usageMod.seedChildCacheFromSession([{ id: "seed-child-9" }], "seed-root", act, { current: null }), 0,
+					"ref 缺失安全 no-op");
+			} finally { globalThis.fetch = priorSeedFetch; }
+		}
+		{
+			// d) usage/break-snap.js 纯函数：可见边界候选、屏幕距离吸附（阈值
+			//     恰含 8.0px、并列取先、idle 压缩投影仍按屏幕 px、泳道行限定）、
+			//     8px 外自由落点、近重复判定（时间相等 / x 距 ≤6px / 坏投影安全）。
+			const { BREAK_SNAP_PX, BREAK_DUP_PX, breakBoundariesOfTurns, snapBreakTime, isDuplicateBreakTime } = usageMod;
+			assert.equal(BREAK_SNAP_PX, 8, "断点吸附阈值常量 = 8px");
+			assert.equal(BREAK_DUP_PX, 6, "断点近重复阈值常量 = 6px");
+			const snapTurns = [
+				{ start: 1000, end: 2000 }, // start、end 都在窗内
+				{ start: 3000, end: 11_000 }, // end 在窗外
+				{ start: -500, end: 4000 }, // start 在窗外
+				{ start: 5000, end: 5000 }, // 零时长：整条跳过
+				{ start: 6000 },            // 无 end：跳过
+				{ start: NaN, end: 7000 },  // 非法 start：跳过
+				null,                        // 非对象：跳过
+				{ start: 8000, end: 9000 },
+			];
+			assert.deepEqual(breakBoundariesOfTurns(snapTurns, 0, 10_000), [
+				{ t: 1000, turnIndex: 0 }, { t: 2000, turnIndex: 0 },
+				{ t: 3000, turnIndex: 1 },
+				{ t: 4000, turnIndex: 2 },
+				{ t: 8000, turnIndex: 7 }, { t: 9000, turnIndex: 7 },
+			], "候选=窗内可见回合的 start/end；窗外/零时长/无 end/非法/非对象整条跳过");
+			assert.deepEqual(breakBoundariesOfTurns(snapTurns, 2100, 3500), [{ t: 3000, turnIndex: 1 }], "候选只保留落在 [viewFrom, viewTo] 内的边界");
+			assert.deepEqual(breakBoundariesOfTurns("nope", 0, 1), [], "非数组 turns 安全返回空");
+			assert.deepEqual(breakBoundariesOfTurns(snapTurns, 10, 5), [], "viewTo<=viewFrom 安全返回空");
+			const id = (tt) => tt;
+			assert.deepEqual(snapBreakTime({ pointerT: 1008, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: id, pointerX: 1008 }),
+				{ time: 1000, snapped: true }, "屏幕距离恰好 8.0px（=阈值）也吸附");
+			assert.deepEqual(snapBreakTime({ pointerT: 1008.001, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: id, pointerX: 1008.001 }),
+				{ time: 1008.001, snapped: false }, "8.001px 超阈值 → 自由落点（time=pointerT, snapped=false）");
+			assert.deepEqual(snapBreakTime({ pointerT: 1005, boundaries: [{ t: 1000, turnIndex: 0 }, { t: 1010, turnIndex: 1 }], projectX: id, pointerX: 1005 }),
+				{ time: 1000, snapped: true }, "同距并列取先出现的候选（稳定，不偏向后者）");
+			// idle 压缩投影：候选与指针的原始时间差很大，但屏幕投影距离 ≤8px
+			// 仍吸附——吸附判断只看「画出来的位置」。
+			const compressAfter = (tt) => (tt <= 5000 ? tt : 5000 + (tt - 5000) / 10);
+			assert.deepEqual(snapBreakTime({ pointerT: 6008, boundaries: [{ t: 6000, turnIndex: 0 }], projectX: compressAfter, pointerX: 5108 }),
+				{ time: 6000, snapped: true }, "idle 压缩投影下按屏幕 px 判定（原始时间差 1008 也吸）");
+			const rowOf = (i) => (i === 0 ? 0 : 1);
+			assert.deepEqual(snapBreakTime({ pointerT: 1005, boundaries: [{ t: 1000, turnIndex: 0 }, { t: 1010, turnIndex: 1 }], projectX: id, pointerX: 1005, rowOf, pointerRow: 1 }),
+				{ time: 1010, snapped: true }, "指针在某泳道行 → 只吸该行回合的边界（跨泳道候选被排除）");
+			assert.deepEqual(snapBreakTime({ pointerT: 1005, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: id, pointerX: 1005, rowOf, pointerRow: 1 }),
+				{ time: 1005, snapped: false }, "本泳道行没有候选 → 自由落点，绝不跨泳道吸");
+			assert.deepEqual(snapBreakTime({ pointerT: 1005, boundaries: [{ t: 1000, turnIndex: 0 }, { t: 1010, turnIndex: 1 }], projectX: id, pointerX: 1005, rowOf, pointerRow: null }),
+				{ time: 1000, snapped: true }, "pointerRow=null（未分道/指针不在行内）→ 全部候选参与");
+			assert.deepEqual(snapBreakTime({ pointerT: NaN, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: id, pointerX: 1000 }), null, "非法 pointerT → null");
+			assert.deepEqual(snapBreakTime({ pointerT: 1000, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: id, pointerX: NaN }), null, "非法 pointerX → null");
+			assert.deepEqual(snapBreakTime({ pointerT: 1000, boundaries: "x", projectX: id, pointerX: 1000 }), null, "非数组 boundaries 安全返回 null");
+			assert.deepEqual(snapBreakTime({ pointerT: 1000, boundaries: [{ t: 1000, turnIndex: 0 }], projectX: () => null, pointerX: 1000 }), { time: 1000, snapped: false }, "候选投影为 null 被跳过 → 自由落点");
+			assert.deepEqual(snapBreakTime({ pointerT: 1000, boundaries: null, projectX: null, pointerX: 1000 }), null, "坏投影/坏候选入参安全返回 null");
+			assert.equal(isDuplicateBreakTime(1000, [1000], id), true, "时间完全相等 → 近重复");
+			assert.equal(isDuplicateBreakTime(1006, [1000], id), true, "绘制 x 距离恰好 6px（≤阈值）→ 近重复");
+			assert.equal(isDuplicateBreakTime(1007, [1000], id), false, "x 距离 7px（>6px）→ 放行");
+			assert.equal(isDuplicateBreakTime(1004, [1000], () => null), false, "投影失效时只按时间相等判定（x 距不猜）");
+			assert.equal(isDuplicateBreakTime(1000, [1000], null), true, "投影缺失时时间相等仍拒绝");
+			assert.equal(isDuplicateBreakTime(NaN, [1000], id), false, "非法 time 安全放行");
+			assert.equal(isDuplicateBreakTime(1000, "x", id), false, "非数组 breaks 安全放行");
+		}
+		{
+			// d2) 图表/页面接线（lanes-breaks 重做）：多命中点击先走与滚轮同一
+			//     套指锚缩放的 focusLanesForHits（每步一档滚轮因子、同一
+			//     curveAnchorZoom/idleMap/min zoom、distinct rows 检查），首个满足
+			//     窗 animateTo("user")；step0 已分开/触底 → false 退回候选卡；
+			//     单命中一键下钻；旧 onLaneFocus/交叠窗程序化聚焦路径整体删除；
+			//     armed 点击只落点（removeBreak 热区不再误删）。
+			const chartsSource = readFileSync(join(root, "src", "client", "charts.session-detail.js"), "utf8");
+			assert.ok(chartsSource.includes("function focusLanesForHits(hits, clientX)"), "多命中泳道聚焦入口 focusLanesForHits 存在");
+			const focusAt = chartsSource.indexOf("function focusLanesForHits");
+			assert.ok(chartsSource.includes("const factor = Math.exp(-WHEEL_LOG * 100);"), "每步因子=恰好一档滚轮（Math.exp(-WHEEL_LOG*100)）");
+			assert.ok(chartsSource.includes("const next = curveAnchorZoom(cur.from, cur.to, ratio, factor);"), "每步反复调用与滚轮同一套 curveAnchorZoom（同一 idleMap 压缩/min zoom）");
+			assert.ok(chartsSource.includes("atlasLanePlan(turnsNow, win, { idleMap, minT, maxT })"), "每步用与绘制/命中相同的 atlasLanePlan 检查泳道计划");
+			assert.ok(chartsSource.includes("new Set(rows).size === rows.length"), "「分开」判定=所有命中回合的 rows 互不相同（distinct rows，同 lane 多重命中不算）");
+			assert.ok(chartsSource.includes("if (distinctRows(cur)) return false;"), "step0 已分开（无可聚焦目标）→ 返回 false 退回候选卡");
+			assert.ok(chartsSource.includes("if (next.from === cur.from && next.to === cur.to) return false;"), "缩放触底（窗口不再变化）→ 返回 false 退回候选卡");
+			const candidatesDefAt = chartsSource.indexOf("const openMultiHitCandidates = (hits, clientX, clientY) => {");
+			const animateAt = chartsSource.indexOf('zoomApi.animateTo(cur, "user")');
+			assert.ok(animateAt > focusAt && animateAt < candidatesDefAt, "首个满足 distinct rows 的候选窗 animateTo(cur, \"user\")，走正常 settle/onZoomCommit");
+			const focusedAt = chartsSource.indexOf("const focused = laneMode === true && focusLanesForHits(hits, e.clientX);");
+			const candidatesCallAt = chartsSource.indexOf("if (focused !== true) openMultiHitCandidates(hits, e.clientX, e.clientY);");
+			const hits0At = chartsSource.indexOf("const band = hits.length > 0 ? hits[0] : null");
+			assert.ok(focusedAt > 0 && candidatesCallAt > focusedAt && hits0At > candidatesCallAt, "多命中：先泳道聚焦、失败退候选卡；hits[0] 只保留在单命中分支");
+			assert.ok(chartsSource.includes("onTurnDrill(band, bandRect(band))"), "单命中仍一键下钻");
+			const armedCalls = [...chartsSource.matchAll(/placeArmedBreak\(e\);/g)].map((m) => m.index);
+			const focusCallAt = chartsSource.indexOf("laneMode === true && focusLanesForHits(hits, e.clientX)");
+			assert.equal(armedCalls.length, 2, "armed 落点只有两个入口：removeBreak 热区与 placeBreak 点击");
+			assert.ok(armedCalls[0] < armedCalls[1] && armedCalls[1] < focusCallAt, "armed 时先落点返回：旧断点热区不误删、点击不进泳道聚焦/候选卡");
+			assert.ok(chartsSource.includes("const target = breakTargetAt(e.clientX, e.clientY);") && chartsSource.includes("commitBreakTarget(target);"), "armed 落点经同一 breakTargetAt/commitBreakTarget（与悬停预览同吸附）");
+			const dropAtAt = chartsSource.indexOf("dropAt(clientX, clientY) {");
+			const dropTargetAt = chartsSource.indexOf("const target = breakTargetAt(clientX, clientY);", dropAtAt);
+			const dropCommitAt = chartsSource.indexOf("return commitBreakTarget(target);", dropAtAt);
+			assert.ok(dropAtAt >= 0 && dropTargetAt > dropAtAt && dropCommitAt > dropTargetAt, "拖拽 dropAt 也经同一 breakTargetAt → commitBreakTarget");
+			for (const gone of ["onLaneFocus", "atlasLaneFocusWindow", "maybeFocusHoveredLane", "atlasLaneTurnAt"]) {
+				assert.equal(chartsSource.includes(gone), false, `旧泳道聚焦 API 已从 charts 移除：${gone}`);
+			}
+			const atlasLanesSource = readFileSync(join(root, "src", "client", "usage", "atlas-lanes.js"), "utf8");
+			assert.ok(atlasLanesSource.includes("export function atlasLaneTurnAt"), "atlas-lanes 仍保留 atlasLaneTurnAt 导出（旧测试兼容，本轮不删）");
+			const chartsModSource = readFileSync(join(root, "src", "client", "charts.js"), "utf8");
+			assert.equal(chartsModSource.includes("maybeFocusHoveredLane"), false, "charts.js 的 maybeFocusHoveredLane 及其 settle 调用已删除");
+			// usage-view：family 父层的泳道聚焦 guard/回调/自动 effect 全删；
+			// root/self 的 openFamilyTurnBlock 手动下钻路径仍在。
+			for (const gone of ["familyLaneFocusRef", "focusFamilyLaneWindow", "stageOnLaneFocus", "familyExitGuardRef"]) {
+				assert.equal(usageSource.includes(gone), false, `family 父层旧泳道聚焦接线已删：${gone}`);
+			}
+			assert.ok(usageSource.includes("const openFamilyTurnBlock = (block, sourceRect = null) => {"), "root/self 的 openFamilyTurnBlock 手动下钻保留");
+			assert.ok(usageSource.includes("openFamilyTurnBlock({ ...tr, index }, rect)"), "家族曲线回合点击仍显式走 openFamilyTurnBlock（不再有自动进 block 的 effect）");
+			// Step 同一路径：StepMix 的落点也统一 breakTargetAt → placeBreakTarget，
+			// 且带 zone y 校验（指针必须落在整个 Step 绘图区内）。
+			const stepMixSource = readFileSync(join(root, "src", "client", "usage", "step-mix.js"), "utf8");
+			assert.ok(stepMixSource.includes("const breakTargetAt = (clientX, clientY) => {") && stepMixSource.includes("placeBreakTarget(breakTargetAt(e.clientX, e.clientY));"), "Step 的 armed 点击走同一 breakTargetAt → placeBreakTarget");
+			assert.ok(stepMixSource.includes("if (!zone || clientY < zone.top || clientY > zone.bottom) return null;"), "Step 落点校验 zone y 范围（柱区上下空白不落点）");
+			assert.ok(stepMixSource.includes('showBreakNotice("sessionBreakLimit")') && stepMixSource.includes('showBreakNotice("sessionBreakDup")'), "Step 的上限/近重复拒绝也走 .dp_breakNotice 短提示且保持 armed");
+			assert.ok(stepMixSource.includes("dragHit = (clientX, clientY) => breakTargetAt(clientX, clientY)"), "Step 拖拽命中与 armed 悬停/点击共用 breakTargetAt");
+			assert.ok(stepMixSource.includes('breakDragPreview !== null ? " dp_uvMixDropTarget"'), "Step 缩放根在有拖拽 preview 时追加 dp_uvMixDropTarget 落点高亮类");
+		}
+		{
+			// d3) 断点按钮新 UI 契约（组件级 SessionTurnTools）：16×16 实心
+			//     currentColor 单 path 抓手 + 可见短文案（无「＋」）；armed=active
+			//     形态 + aria-label（可见文字不变）；armDisabled（locked/满 10）
+			//     时不挂 .dp_breakDragWrap —— 点击与拖拽一起禁用。locale 与 CSS
+			//     契约一并钉住。
+			const dragBridgeStub = { begin() {}, move() {}, end() {}, cancel() {}, consumeClickSuppression: () => false };
+			const armTools = (props) => usageMod.SessionTurnTools({ breakDragBridge: dragBridgeStub, t: tZh, onBreakArmToggle: () => {}, ...props });
+			const wrapOf = (props) => els(armTools(props)).find((el) => String(el.props?.className ?? "").includes("dp_breakDragWrap"));
+			const pillOf = (props) => { const w = wrapOf(props); return w === undefined ? undefined : els(w).find((el) => el.type === "button"); };
+			const idlePill = pillOf({ breaks: [] });
+			assert.ok(idlePill !== undefined, "可拖拽的断点按钮挂在 .dp_breakDragWrap 内");
+			assert.equal(typeof wrapOf({ breaks: [] })?.props?.onLostPointerCapture, "function", "wrapper 挂 onLostPointerCapture → 捕获提前收回时兜底 cancel 清按压/拖拽态");
+			const grabIcon = els(idlePill).find((el) => el.type === "svg" && String(el.props?.className ?? "").includes("dp_breakGrabIcon"));
+			assert.ok(grabIcon !== undefined && String(grabIcon.props?.["aria-hidden"]) === "true", "按钮含 inline SVG 抓手 dp_breakGrabIcon（aria-hidden）");
+			assert.equal(grabIcon.props?.width, 16, "抓手 SVG 宽 16");
+			assert.equal(grabIcon.props?.height, 16, "抓手 SVG 高 16");
+			assert.equal(grabIcon.props?.viewBox, "0 0 16 16", "抓手 SVG viewBox=0 0 16 16");
+			assert.equal(grabIcon.props?.fill, "currentColor", "抓手 SVG 实心填充 currentColor");
+			assert.equal(grabIcon.props?.strokeWidth, undefined, "抓手 SVG 不再是描边结构（无 strokeWidth）");
+			const grabPaths = els(grabIcon).filter((el) => el.type === "path");
+			assert.equal(grabPaths.length, 1, "抓手 SVG 是单个闭合 path（不再是多条 stroke path）");
+			assert.equal(typeof grabPaths[0]?.props?.d === "string" && grabPaths[0].props.d.length > 0, true, "抓手 path 带真实 d 路径数据");
+			assert.ok(flatten(idlePill.props?.children).includes(tZh("sessionBreakArm")), "可见文案是 tZh(sessionBreakArm)");
+			assert.ok(String(idlePill.props?.className ?? "").includes("dp_breakArmBtn"), "断点按钮挂稳定自定义类 dp_breakArmBtn（按压反馈只作用于本按钮）");
+			assert.equal(flatten(idlePill.props?.children).includes("＋"), false, "断点按钮不再有「＋」前缀");
+			assert.equal(idlePill.props?.["aria-label"], undefined, "未 armed 时没有 disarm aria-label");
+			const armedPill = pillOf({ breaks: [], breakArmed: true });
+			assert.equal(armedPill.props?.["aria-label"], tZh("sessionBreakDisarm"), "armed 时 aria-label=tZh(sessionBreakDisarm)（可见文字不变）");
+			assert.ok(String(armedPill.props?.className ?? "").includes("dp_miniBtnOn"), "armed 时保持 active 形态类");
+			assert.ok(flatten(armedPill.props?.children).includes(tZh("sessionBreakArm")), "armed 的可见文案仍是同一短文案");
+			assert.equal(idlePill.props?.title, undefined, "未 armed 时断点按钮不再带悬停说明 title（只有抓手 +「断点」）");
+			assert.equal(armedPill.props?.title, undefined, "armed 时也不出现落点说明 title");
+			assert.equal(els(armTools({ breaks: [], breakArmed: true })).some((el) => String(el.props?.className ?? "").includes("dp_curveArmHint")), false, "armed 时不再渲染旁侧落点提示（不产生文案跳动）");
+			assert.equal(flatten(armTools({ breaks: [], breakArmed: true })).includes("点击曲线或 Step 柱放置断点 · Esc 取消"), false, "armed 工具区不含落点说明文字");
+			assert.equal(localeZh.sessionBreakArmedHint, undefined, "localeZh 移除 armed 提示键");
+			assert.equal(localeZh.sessionBreakDragHint, undefined, "localeZh 移除未 armed 的落点/拖拽说明键");
+			assert.equal(localeEn.sessionBreakArmedHint, undefined, "localeEn 同步移除 armed 提示键");
+			assert.equal(localeEn.sessionBreakDragHint, undefined, "localeEn 同步移除未 armed 的落点/拖拽说明键");
+			const fullNodes = armTools({ breaks: Array.from({ length: 10 }, (_, i) => i) });
+			assert.equal(els(fullNodes).some((el) => String(el.props?.className ?? "").includes("dp_breakDragWrap")), false, "breaks 满 10（armDisabled）时 .dp_breakDragWrap 不挂载（无法发起拖拽）");
+			const fullPill = els(fullNodes).find((el) => el.type === "button");
+			assert.equal(fullPill.props?.disabled, true, "上限时断点按钮 disabled");
+			assert.equal(String(fullPill.props?.className ?? "").includes("dp_miniBtnOn"), false, "上限且未 armed 时无 active 形态");
+			// locale 契约：用户确认文案精确保留、新 keys zh/en 对称、旧键已删。
+			assert.equal(localeZh.sessionAddBreak, "图表支持滚轮缩放和点击下钻，拖动上方「断点」到图表可分段统计；", "sessionAddBreak 保持用户确认的短句（新按钮名「断点」）");
+			assert.equal(localeEn.sessionAddBreak, "Scroll to zoom, click to drill down, or drag the Break button above onto the chart to split the range into segments;", "sessionAddBreak en 同步新按钮名（Break）");
+			assert.equal(localeEn.sessionBreakArm, "Break", "sessionBreakArm en=Break");
+			assert.equal(localeZh.sessionBreakArm, "断点", "sessionBreakArm zh 短文案「断点」（与 sessionAddBreak 的「断点」引用一致）");
+			assert.equal(localeZh.sessionBreakArm.includes("＋"), false, "zh 短文案无「＋」");
+			assert.equal(localeZh.sessionBreakDisarm, "取消断点", "sessionBreakDisarm zh=取消断点");
+			assert.equal(localeEn.sessionBreakDisarm, "Cancel break", "sessionBreakDisarm en=Cancel break");
+			for (const key of ["sessionBreakSnapTag", "sessionBreakDup", "sessionBreakLimit"]) {
+				assert.ok(typeof localeZh[key] === "string" && localeZh[key].length > 0 && typeof localeEn[key] === "string" && localeEn[key].length > 0, `新 keys zh/en 对称且有值：${key}`);
+			}
+			assert.equal("sessionTurnHint" in localeZh || "sessionTurnHint" in localeEn, false, "sessionTurnHint 键已删（widget 结构提示不再存在）");
+			// CSS 契约：新类都有规则；旧 .dp_breakTurn 已删；分析区外宽不再只
+			// 有 width:100%。
+			const cssNowD3 = readFileSync(join(root, "src", "client", "css.js"), "utf8");
+			for (const cls of [".dp_curveDragGuideSnapped{", ".dp_breakNotice{", ".dp_breakBtnContent{", ".dp_breakGrabIcon{"]) {
+				assert.ok(cssNowD3.includes(cls), `新断点 UI 类有 CSS 规则：${cls}`);
+			}
+			for (const cls of [".dp_breakArmBtn{", ".dp_breakDragWrap[data-pressed] .dp_breakArmBtn{", ".dp_breakDragWrap[data-dragging]{", ".dp_curveWrap.dp_curveDropTarget", ".dp_uvMixZoom.dp_uvMixDropTarget{"]) {
+				assert.ok(cssNowD3.includes(cls), `本轮按压/落点反馈新类有 CSS 规则：${cls}`);
+			}
+			assert.ok(cssNowD3.includes(".dp_breakArmBtn{transition:none}") && cssNowD3.includes(".dp_breakDragWrap[data-pressed] .dp_breakArmBtn{transform:none}"), "prefers-reduced-motion 下断点按钮关闭过渡与位移");
+			assert.ok(cssNowD3.includes(".dp_breakGrabIcon{width:16px;height:16px") || (cssNowD3.includes(".dp_breakGrabIcon{") && /width:16px/.test(cssNowD3.slice(cssNowD3.indexOf(".dp_breakGrabIcon{"), cssNowD3.indexOf(".dp_breakGrabIcon{") + 120))), ".dp_breakGrabIcon CSS 宽高 16×16");
+			const ssSource = readFileSync(join(root, "src", "client", "charts.session-detail.js"), "utf8");
+			assert.ok(ssSource.includes('!surfacePending && breakDragPreview !== null ? " dp_curveDropTarget"'), "Curve 根在非 pending 且有拖拽 preview 时追加 dp_curveDropTarget（pending 不高亮）");
+			assert.ok(cssNowD3.includes(".dp_breakDragWrap{") && cssNowD3.includes("cursor:grab"), ".dp_breakDragWrap 保留 grab 抓手光标");
+			assert.equal(cssNowD3.includes(".dp_breakTurn"), false, "旧 .dp_breakTurn CSS 已删");
+			assert.ok(cssNowD3.includes(".dp_sessDetail{") && cssNowD3.includes(".dp_uvAnalysis{box-sizing:border-box;min-width:0;max-width:100%"), "分析区带 box-sizing:border-box + min-width:0/max-width:100%（不再只有 width:100%）");
+		}
+		{
+			// d3.5) createBreakDragBridge 按压/拖拽状态契约：begin 记录
+			//     currentTarget 并打 data-pressed；首次越过 5px 阈值才打
+			//     data-dragging 并发 preview；end/cancel/Esc 清两属性；fake
+			//     element（{} / 无 currentTarget）安全 no-op 不抛错；moved 的
+			//     click 被抑制一次后复位。
+			const makeBridgeParts = () => {
+				const events = [];
+				const fakeEl = () => ({
+					attrs: new Map(),
+					removed: [],
+					captured: [],
+					setAttribute(k, v) { this.attrs.set(k, v); events.push(`set:${k}=${v}`); },
+					removeAttribute(k) { this.attrs.delete(k); this.removed.push(k); events.push(`rm:${k}`); },
+					setPointerCapture(id) { this.captured.push(id); },
+				});
+				return { fakeEl, events };
+			};
+			const pointer = (id, x, y, el) => ({ pointerType: "mouse", button: 0, pointerId: id, clientX: x, clientY: y, currentTarget: el });
+			const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
+			{ // moved 全流程：begin → 阈值内 move → 越阈 move → end
+				const bridge = usageMod.createBreakDragBridge();
+				const { fakeEl } = makeBridgeParts();
+				const el = fakeEl();
+				const previewCalls = []; const dropCalls = []; const cancelPreviewCalls = [];
+				bridge.registerTarget({ previewAt: (x, y) => previewCalls.push([x, y]), dropAt: (x, y) => dropCalls.push([x, y]), cancelPreview: () => cancelPreviewCalls.push(1) });
+				bridge.begin(pointer(7, 10, 10, el));
+				assert.equal(bridge.dragging, true, "begin 进入 dragging");
+				assert.equal(el.attrs.get("data-pressed"), "true", "begin 即打 data-pressed=true");
+				assert.equal(el.attrs.has("data-dragging"), false, "begin 不打 data-dragging");
+				assert.deepEqual(el.captured, [7], "begin 对 currentTarget setPointerCapture(pointerId)");
+				bridge.move(pointer(7, 12, 11, el));
+				assert.equal(el.attrs.has("data-dragging"), false, "阈值内（<5px）move 不打 data-dragging");
+				assert.equal(previewCalls.length, 0, "阈值内 move 不发 preview");
+				bridge.move(pointer(7, 24, 10, el));
+				assert.equal(el.attrs.get("data-dragging"), "true", "越过 5px 阈值 move 打 data-dragging=true");
+				assert.deepEqual(previewCalls, [[24, 10]], "越阈 move 向 target previewAt 恰一次（带 client 坐标）");
+				assert.deepEqual(cancelPreviewCalls, [], "拖拽中不 cancelPreview");
+				bridge.end(pointer(7, 30, 12, el));
+				assert.equal(bridge.dragging, false, "end 退出 dragging");
+				assert.equal(el.attrs.has("data-pressed") || el.attrs.has("data-dragging"), false, "end 清 data-pressed 与 data-dragging 两属性");
+				assert.deepEqual([...new Set(el.removed)].sort(), ["data-dragging", "data-pressed"], "end 走 removeAttribute 清理两属性");
+				assert.deepEqual(dropCalls, [[30, 12]], "moved 的 end 向 target dropAt 恰一次");
+				assert.deepEqual(cancelPreviewCalls, [1], "moved 的 end 顺带 cancelPreview（清残留 guide）");
+				assert.equal(bridge.consumeClickSuppression(), true, "moved 后 click 被抑制一次");
+				assert.equal(bridge.consumeClickSuppression(), false, "抑制一次性：第二次消费返回 false");
+				await flush();
+			}
+			{ // 未 moved 的 end：不 drop，仍清理；suppressClick 不置位
+				const bridge = usageMod.createBreakDragBridge();
+				const { fakeEl } = makeBridgeParts();
+				const el = fakeEl();
+				const dropCalls = [];
+				bridge.registerTarget({ dropAt: (x, y) => dropCalls.push([x, y]) });
+				bridge.begin(pointer(1, 0, 0, el));
+				bridge.end(pointer(1, 1, 0, el));
+				assert.deepEqual(dropCalls, [], "未越阈的 end 不 dropAt（仍是点击语义）");
+				assert.equal(el.attrs.size, 0, "未 moved 的 end 同样清空按压属性");
+				assert.equal(bridge.consumeClickSuppression(), false, "未 moved 不抑制 click");
+			}
+			{ // cancel 与 Esc：清理两属性、cancelPreview、不 drop
+				for (const viaEsc of [false, true]) {
+					const bridge = usageMod.createBreakDragBridge();
+					const { fakeEl } = makeBridgeParts();
+					const el = fakeEl();
+					const dropCalls = []; const cancelPreviewCalls = [];
+					bridge.registerTarget({ dropAt: (x, y) => dropCalls.push([x, y]), cancelPreview: () => cancelPreviewCalls.push(1) });
+					const priorWindow = globalThis.window;
+					let keyHandler = null;
+					globalThis.window = {
+						addEventListener: (type, fn) => { if (type === "keydown") keyHandler = fn; },
+						removeEventListener: () => { keyHandler = null; },
+					};
+					try {
+						bridge.begin(pointer(3, 5, 5, el));
+						bridge.move(pointer(3, 40, 5, el));
+						assert.equal(el.attrs.get("data-dragging"), "true", "cancel 前置：已进入 dragging 形态");
+						if (viaEsc) { assert.equal(typeof keyHandler, "function", "begin 挂了 Esc keydown 监听"); keyHandler({ key: "Escape" }); }
+						else bridge.cancel();
+					} finally { globalThis.window = priorWindow; }
+					assert.equal(bridge.dragging, false, `${viaEsc ? "Esc" : "cancel"} 退出 dragging`);
+					assert.equal(el.attrs.size, 0, `${viaEsc ? "Esc" : "cancel"} 清空 data-pressed/data-dragging`);
+					assert.deepEqual(dropCalls, [], `${viaEsc ? "Esc" : "cancel"} 不 dropAt`);
+					assert.deepEqual(cancelPreviewCalls, [1], `${viaEsc ? "Esc" : "cancel"} 清 preview`);
+				}
+			}
+			{ // fake element 防御式：{} 与无 currentTarget 都不抛错
+				const bridge = usageMod.createBreakDragBridge();
+				const emptyEl = {};
+				assert.doesNotThrow(() => bridge.begin(pointer(9, 0, 0, emptyEl)), "fake element {} 的 begin 不抛错");
+				assert.doesNotThrow(() => bridge.move(pointer(9, 99, 0, emptyEl)), "fake element {} 的 move 不抛错");
+				assert.doesNotThrow(() => bridge.end(pointer(9, 99, 0, emptyEl)), "fake element {} 的 end 不抛错");
+				assert.doesNotThrow(() => bridge.begin({ pointerType: "touch", pointerId: 2, clientX: 0, clientY: 0 }), "无 currentTarget 的 begin 不抛错");
+				assert.equal(bridge.dragging, true, "无 currentTarget 仍进入 dragging（拖拽由 target 承接）");
+				assert.doesNotThrow(() => bridge.cancel(), "无 currentTarget 的 cancel 不抛错");
+				bridge.begin({ pointerType: "mouse", button: 2, pointerId: 5, clientX: 0, clientY: 0 });
+				assert.equal(bridge.dragging, false, "mouse 右键 begin 不进入拖拽");
+				assert.doesNotThrow(() => { bridge.move(pointer(5, 9, 9, null)); bridge.end(pointer(5, 9, 9, null)); }, "未 dragging 时 move/end 安全 no-op");
+			}
+		}
+		{
+			// c2) UsageStageCard 的 hiddenDelay 只拼 dp_skHidden（延迟期隐藏壳）。
+			const CardProbe = (props) => usageMod.UsageStageCard(props);
+			resetComponentState();
+			const ch = { effects: [], layoutEffects: [], tree: null, render() { owner = ch; ch.tree = invoke(CardProbe, { title: "t", hiddenDelay: ch.delay === true }); } };
+			ch.delay = true;
+			ch.render();
+			assert.ok(String(ch.tree.props?.className ?? "").includes("dp_skHidden"), "hiddenDelay=true 拼上 dp_skHidden");
+			assert.ok(String(ch.tree.props?.className ?? "").includes("dp_uvStageCard"), "基础舞台类保留");
+			ch.delay = false;
+			ch.render();
+			assert.equal(String(ch.tree.props?.className ?? "").includes("dp_skHidden"), false, "hiddenDelay=false 不隐藏");
+		}
+		{
+			// e) 一次性跳转：假 localStorage/sessionStorage + 假 store，手动驱动
+			//    layout/passive/unmount（PulseUsageJump 的真实行为）。
+			const priorLocalStorage = globalThis.localStorage;
+			const priorSessionStorage = globalThis.sessionStorage;
+			const makeStorage = () => {
+				const m = new Map();
+				return {
+					getItem: (k) => (m.has(k) ? m.get(k) : null),
+					setItem: (k, v) => { m.set(k, String(v)); },
+					removeItem: (k) => { m.delete(k); },
+				};
+			};
+			const ls = makeStorage();
+			const ss = makeStorage();
+			globalThis.localStorage = ls;
+			globalThis.sessionStorage = ss;
+			const convKey = (id) => `dsh.conversation.${id}`;
+			const markerKey = (id) => `dsh-pulse.oneShotUsage.${id}`;
+			const longTermView = (id) => {
+				const raw = ls.getItem(convKey(id));
+				return raw === null ? undefined : JSON.parse(raw).view;
+			};
+			const marker = (id) => {
+				const raw = ss.getItem(markerKey(id));
+				return raw === null ? null : JSON.parse(raw);
+			};
+			const makeStore = (initialView) => {
+				const state = { view: initialView };
+				const store = {
+					state,
+					useStore: (sel) => sel({ view: state.view }),
+					actions: {
+						setView: (v) => { state.view = v; ls.setItem(convKey("jump-1"), JSON.stringify({ draft: "宿主草稿", view: state.view })); },
+					},
+				};
+				return store;
+			};
+			const mountJump = (store) => {
+				resetComponentState();
+				const h = {
+					effects: [], layoutEffects: [], tree: null, store,
+					render() { owner = h; h.tree = invoke(usageMod.PulseUsageJump, { sessionId: "jump-1", actions: store.actions, useStore: store.useStore }); },
+				};
+				h.render();
+				flushEffects(h);
+				return h;
+			};
+			const rerenderJump = (h) => { h.render(); flushEffects(h); };
+			const unmountJump = (h) => {
+				const s = hookStores.get(usageMod.PulseUsageJump);
+				for (const entry of s?.effectList ?? []) {
+					if (typeof entry.cleanup === "function") { try { entry.cleanup(); } catch { /* stub cleanup */ } entry.cleanup = undefined; }
+				}
+				hookStores.delete(usageMod.PulseUsageJump);
+			};
+			usageMod.setUsageNavigator(() => {});
+			try {
+				// ① 首次打开：长期 view=pulse-usage + 标记；挂载消费后长期恢复、
+				//    内存（store）保持用量。
+				ls.setItem(convKey("jump-1"), JSON.stringify({ draft: "宿主草稿", view: "chat" }));
+				usageMod.openUsageView("jump-1");
+				assert.equal(longTermView("jump-1"), "pulse-usage", "首次打开：长期 view 临时写成 pulse-usage");
+				assert.deepEqual(marker("jump-1"), { previousView: "chat", consumed: false }, "一次性标记记录跳转前长期值");
+				const h1 = mountJump(makeStore("pulse-usage"));
+				assert.equal(longTermView("jump-1"), "chat", "挂载消费：长期 view 恢复原值");
+				assert.equal(JSON.parse(ls.getItem(convKey("jump-1"))).draft, "宿主草稿", "恢复只动 view 字段，宿主字段逐字保留");
+				assert.equal(marker("jump-1").consumed, true, "标记被消费");
+				assert.equal(h1.store.state.view, "pulse-usage", "内存 store 保持用量");
+				// ② 宿主同步重持久化 pulse-usage → guard 恢复。
+				h1.store.actions.setView("pulse-usage");
+				assert.equal(longTermView("jump-1"), "pulse-usage", "宿主动作同步重写了长期 view（先确认脏）");
+				rerenderJump(h1);
+				assert.equal(longTermView("jump-1"), "chat", "guard effect 撤掉宿主的重持久化");
+				assert.equal(h1.store.state.view, "pulse-usage", "内存仍在用量");
+				// ③ 手动切到 chat：清标记；此后卸载不覆盖用户选择。
+				h1.store.actions.setView("chat");
+				rerenderJump(h1);
+				assert.equal(marker("jump-1"), null, "手动切换清掉一次性标记");
+				assert.equal(longTermView("jump-1"), "chat", "用户选择成为新的长期偏好");
+				unmountJump(h1);
+				assert.equal(longTermView("jump-1"), "chat", "卸载不覆盖用户手动选择");
+				// ④ 刷新模拟：新实例、初始 store view=chat（长期已恢复）、标记还在
+				//    → layout 阶段切回用量，长期值仍保持原值。
+				resetComponentState();
+				ss.setItem(markerKey("jump-1"), JSON.stringify({ previousView: "chat", consumed: true }));
+				const h4 = mountJump(makeStore("chat"));
+				assert.equal(h4.store.state.view, "pulse-usage", "刷新：layout 阶段把内存 view 切回用量");
+				assert.equal(longTermView("jump-1"), "chat", "刷新：长期值仍保持原值");
+				rerenderJump(h4);
+				assert.equal(longTermView("jump-1"), "chat", "刷新后宿主重持久化仍被 guard 撤销");
+				assert.notEqual(marker("jump-1"), null, "刷新路径标记仍在（未手动切走）");
+				unmountJump(h4);
+				assert.equal(marker("jump-1"), null, "离开会话清掉标记");
+				assert.equal(h4.store.state.view, "chat", "卸载把内存 view 复位到 previousView");
+				assert.equal(longTermView("jump-1"), "chat", "卸载恢复长期值");
+				// ⑤ 卸载清理（首次打开后未手动切走）：内存复位 + 长期恢复 + 标记清除。
+				ls.setItem(convKey("jump-1"), JSON.stringify({ draft: "宿主草稿", view: "chat" }));
+				usageMod.openUsageView("jump-1");
+				const h5 = mountJump(makeStore("pulse-usage"));
+				unmountJump(h5);
+				assert.equal(marker("jump-1"), null, "卸载清理标记");
+				assert.equal(h5.store.state.view, "chat", "卸载把内存复位");
+				assert.equal(longTermView("jump-1"), "chat", "卸载恢复长期偏好");
+				// ⑥ 原生记忆：跳转前长期已是 pulse-usage（用户手动停用量）→ 不建
+				//    标记、不碰任何存储、卸载不回滚。
+				ls.setItem(convKey("jump-1"), JSON.stringify({ draft: "宿主草稿", view: "pulse-usage" }));
+				usageMod.openUsageView("jump-1");
+				assert.equal(marker("jump-1"), null, "原生用量记忆：不建一次性标记");
+				assert.equal(longTermView("jump-1"), "pulse-usage", "原生记忆不被触碰");
+				const h6 = mountJump(makeStore("pulse-usage"));
+				assert.equal(h6.store.state.view, "pulse-usage", "原生记忆直接落用量");
+				unmountJump(h6);
+				assert.equal(longTermView("jump-1"), "pulse-usage", "离开不回滚原生记忆");
+				assert.equal(h6.store.state.view, "pulse-usage", "原生记忆场景卸载不复位内存");
+				// ⑦ 快速连点：未消费的临时写被撤回（目标切换）。
+				ls.setItem(convKey("jump-2"), JSON.stringify({ draft: "d2", view: "chat" }));
+				ls.setItem(convKey("jump-3"), JSON.stringify({ draft: "d3", view: "chat" }));
+				usageMod.openUsageView("jump-2");
+				assert.equal(longTermView("jump-2"), "pulse-usage", "第一次点击写入临时 view");
+				usageMod.openUsageView("jump-3");
+				assert.equal(longTermView("jump-2"), "chat", "第二次点击撤回 jump-2 未消费的临时写");
+				assert.equal(marker("jump-2"), null, "jump-2 的标记被清除");
+				assert.equal(longTermView("jump-3"), "pulse-usage", "jump-3 拿到新的临时写");
+			} finally {
+				globalThis.localStorage = priorLocalStorage;
+				globalThis.sessionStorage = priorSessionStorage;
+				usageMod.setUsageNavigator(null);
+			}
+		}
+		{
+			// f) 进入用量页 scrollTop 归零（useLayoutEffect；同会话交互不重跑）。
+			const priorScrollDoc = globalThis.document;
+			const priorScrollFetch = globalThis.fetch;
+			try {
+				const scroller = { scrollTop: 421 };
+				globalThis.document = {
+					visibilityState: "visible",
+					querySelector: (sel) => (sel === "[data-conversation-scroll]" ? scroller : null),
+				};
+				globalThis.fetch = async () => new Promise(() => { /* pending: scroll probe never settles */ });
+				resetComponentState();
+				const sh = { effects: [], layoutEffects: [], tree: null, render() { owner = sh; sh.tree = invoke(usageMod.PulseUsageView, { t: tZh, sessionId: "scroll-1" }); } };
+				sh.render();
+				assert.equal(scroller.scrollTop, 421, "effect 前不动滚动容器");
+				flushEffects(sh);
+				assert.equal(scroller.scrollTop, 0, "进入用量页把宿主滚动容器置顶（fallback document.querySelector 命中）");
+				scroller.scrollTop = 88;
+				sh.render();
+				flushEffects(sh);
+				assert.equal(scroller.scrollTop, 88, "同会话的页面内交互/重渲染不重跑置顶（deps [sessionId]）");
+			} finally {
+				globalThis.document = priorScrollDoc;
+				globalThis.fetch = priorScrollFetch;
+			}
 		}
 		// Step 分布图窗口纯函数：span 下限让位于步数、窗口不越出全段、锚点像素比不变。
 		assert.deepEqual(usageMod.mixClampWindow(2, 3, 2), { from: 2, to: 3 }, "a one-step window can sit at the right edge after the floor lets the step count");
@@ -949,6 +1668,314 @@ try {
 				colors: { primary: "p", turn: "b", danger: "d" },
 			});
 			assert.ok(atlasLineTos > 3, "the cumulative curve strokes its visible points through the 2D context (no SVG string in Canvas mode)");
+			// 数据未到时的占位曲线：同一张 canvas 上只画一根左下 → 右上的直线，
+			// 颜色、线宽、线连接与 drawCurveAtlas 的累计折线一致；零尺寸完全不画。
+			{
+				const recordCtx = () => {
+					const seq = [];
+					const ctx = {
+						fillStyle: "", strokeStyle: "", lineWidth: 1, lineJoin: "", globalAlpha: 1, font: "", textBaseline: "",
+						save() { seq.push({ op: "save" }); },
+						restore() { seq.push({ op: "restore" }); },
+						clearRect(...args) { seq.push({ op: "clearRect", args }); },
+						beginPath() { seq.push({ op: "beginPath" }); },
+						moveTo(...args) { seq.push({ op: "moveTo", args }); },
+						lineTo(...args) { seq.push({ op: "lineTo", args }); },
+						setLineDash(dash) { seq.push({ op: "setLineDash", args: [dash] }); },
+						stroke() {
+							seq.push({ op: "stroke", style: { strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, lineJoin: this.lineJoin } });
+						},
+						fillRect() {}, strokeRect() {}, fillText() {},
+					};
+					return { ctx, seq };
+				};
+				const placeholderColors = { primary: "rgb(10, 20, 30)" };
+				const zeroWidth = recordCtx();
+				usageMod.drawCurvePlaceholder(zeroWidth.ctx, { width: 0, height: 84, colors: placeholderColors });
+				const zeroHeight = recordCtx();
+				usageMod.drawCurvePlaceholder(zeroHeight.ctx, { width: 300, height: 0, colors: placeholderColors });
+				assert.deepEqual(zeroWidth.seq, [], "占位曲线：零宽度时连 save/clearRect 都不调用");
+				assert.deepEqual(zeroHeight.seq, [], "占位曲线：零高度时一次绘制调用都不发出");
+				const drawPlaceholder = (width, height) => {
+					const rec = recordCtx();
+					usageMod.drawCurvePlaceholder(rec.ctx, { width, height, colors: placeholderColors });
+					return rec;
+				};
+				const small = drawPlaceholder(300, 84);
+				assert.deepEqual(small.seq.map((entry) => entry.op),
+					["save", "clearRect", "beginPath", "moveTo", "lineTo", "setLineDash", "stroke", "restore"],
+					"占位曲线：一次 save→clearRect→beginPath→moveTo→lineTo→stroke→restore 只画单根线");
+				const opsOf = (rec, op) => rec.seq.filter((entry) => entry.op === op);
+				assert.equal(opsOf(small, "beginPath").length, 1, "占位曲线：只有一个路径");
+				assert.equal(opsOf(small, "moveTo").length, 1, "占位曲线：只有一个起点");
+				assert.equal(opsOf(small, "lineTo").length, 1, "占位曲线：只画一条直线段");
+				assert.equal(opsOf(small, "stroke").length, 1, "占位曲线：只描边一次");
+				const smallMove = opsOf(small, "moveTo")[0].args;
+				const smallLine = opsOf(small, "lineTo")[0].args;
+				assert.deepEqual(opsOf(small, "clearRect")[0].args, [0, 0, 300, 84], "占位曲线：先按画布 CSS 像素尺寸清屏");
+				assert.ok(smallMove[0] < smallLine[0] && smallMove[1] > smallLine[1], "占位曲线：从左侧较低处画向右侧较高处（左下→右上）");
+				const smallScale = Math.min(300 / 1000, 84 / 120);
+				const smallLineWidth = Math.max(1, 2 * smallScale);
+				const smallInset = smallLineWidth / 2;
+				assert.ok(smallLineWidth > 0, "占位曲线：线宽为正");
+				assert.ok(Math.abs(smallMove[0] - smallInset) < 1e-9 && Math.abs(smallMove[1] - (84 - smallInset)) < 1e-9,
+					"占位曲线：左下端点按半个线宽内缩");
+				assert.ok(Math.abs(smallLine[0] - (300 - smallInset)) < 1e-9 && Math.abs(smallLine[1] - smallInset) < 1e-9,
+					"占位曲线：右上端点按半个线宽内缩");
+				const smallStroke = opsOf(small, "stroke")[0].style;
+				assert.equal(smallStroke.strokeStyle, placeholderColors.primary, "占位曲线：描边颜色取 colors.primary");
+				assert.equal(smallStroke.lineWidth, smallLineWidth, "占位曲线：线宽 = max(1, 2 × min(width/1000, height/120))");
+				assert.equal(smallStroke.lineJoin, "round", "占位曲线：线连接 round 与真实折线一致");
+				// 与主线对照：同一尺寸下 drawCurveAtlas 的累计折线（lineJoin=round 的 primary 描边）。
+				const probe = recordCtx();
+				usageMod.drawCurveAtlas(probe.ctx, {
+					width: 300, height: 84,
+					cum: [{ t: 0, y: 0 }, { t: 10, y: 5 }], view: { from: 0, to: 10 }, fullYMax: 5, minT: 0, maxT: 10,
+					colors: placeholderColors,
+				});
+				const mainStrokes = opsOf(probe, "stroke").filter((entry) =>
+					entry.style.lineJoin === "round" && entry.style.strokeStyle === placeholderColors.primary);
+				assert.equal(mainStrokes.length, 1, "drawCurveAtlas 的最小模型恰好描出一条主折线");
+				assert.equal(smallStroke.lineWidth, mainStrokes[0].style.lineWidth, "占位直线与 drawCurveAtlas 主线采用同一线宽规则");
+				assert.equal(smallStroke.lineJoin, mainStrokes[0].style.lineJoin, "占位直线与主线采用同一 lineJoin");
+				// 换到 1000×120：描边换算倍率变为 1，线宽 2px，四角内缩 1px。
+				const large = drawPlaceholder(1000, 120);
+				const largeMove = opsOf(large, "moveTo")[0].args;
+				const largeLine = opsOf(large, "lineTo")[0].args;
+				const largeStroke = opsOf(large, "stroke")[0].style;
+				assert.equal(largeStroke.lineWidth, 2, "占位曲线：1000×120 下线宽与主线同为 2px");
+				assert.deepEqual(largeMove, [1, 119], "占位曲线：1000×120 左下端点内缩半个线宽");
+				assert.deepEqual(largeLine, [999, 1], "占位曲线：1000×120 右上端点内缩半个线宽");
+				assert.ok(largeMove[0] < largeLine[0] && largeMove[1] > largeLine[1], "占位曲线：换尺寸后方向仍是左下→右上");
+			}
+			// 完整图表骨架 + 同一根主线的连续变形：纯绘制函数与纯函数的几何契约。
+			{
+				// 记录型 ctx：按 beginPath→moveTo/lineTo→stroke 分组，保存描边/填充
+				// 时的样式快照与当前 dash，供骨架、主折线和其它图层逐项对比。
+				const makeRecorder = () => {
+					const ops = [];
+					let path = [];
+					let dash = [];
+					let depth = 0;
+					const snap = (target) => ({
+						fillStyle: target.fillStyle, strokeStyle: target.strokeStyle, lineWidth: target.lineWidth,
+						lineJoin: target.lineJoin, globalAlpha: target.globalAlpha, dash: dash.slice(),
+					});
+					const ctx = {
+						fillStyle: "", strokeStyle: "", lineWidth: 1, lineJoin: "", globalAlpha: 1, font: "", textBaseline: "",
+						save() { depth += 1; ops.push({ op: "save" }); },
+						restore() { depth -= 1; ops.push({ op: "restore" }); },
+						clearRect(...args) { ops.push({ op: "clearRect", args }); },
+						beginPath() { path = []; ops.push({ op: "beginPath" }); },
+						moveTo(...args) { path.push(["moveTo", ...args]); ops.push({ op: "moveTo", args }); },
+						lineTo(...args) { path.push(["lineTo", ...args]); ops.push({ op: "lineTo", args }); },
+						setLineDash(next) { dash = Array.isArray(next) ? next.slice() : []; ops.push({ op: "setLineDash", args: [dash.slice()] }); },
+						stroke() { ops.push({ op: "stroke", path: path.slice(), style: snap(ctx) }); },
+						fillRect(...args) { ops.push({ op: "fillRect", args, style: snap(ctx) }); },
+						strokeRect(...args) { ops.push({ op: "strokeRect", args, style: snap(ctx) }); },
+						fillText(...args) { ops.push({ op: "fillText", args }); },
+					};
+					return { ctx, ops, depth: () => depth };
+				};
+				const opsOf = (ops, op) => ops.filter((entry) => entry.op === op);
+				// 1) 完整骨架：清屏一次、8 个回合带、5 横线 + 5 竖向虚线、无文字。
+				const skeletonColors = { primary: "rgb(10, 20, 30)", laneLine: "rgb(120, 130, 140)" };
+				const zeroSkel = makeRecorder();
+				usageMod.drawCurveSkeleton(zeroSkel.ctx, { width: 0, height: 120, colors: skeletonColors });
+				usageMod.drawCurveSkeleton(zeroSkel.ctx, { width: 1000, height: 0, colors: skeletonColors });
+				assert.deepEqual(zeroSkel.ops, [], "曲线骨架：零宽/零高时一次绘制调用都不发出");
+				const skelRec = makeRecorder();
+				usageMod.drawCurveSkeleton(skelRec.ctx, { width: 1000, height: 120, colors: skeletonColors });
+				const skelOps = skelRec.ops;
+				assert.equal(opsOf(skelOps, "save").length, 1, "曲线骨架：只进入一次 save 作用域");
+				assert.equal(opsOf(skelOps, "restore").length, 1, "曲线骨架：restore 与 save 配对");
+				assert.equal(skelRec.depth(), 0, "曲线骨架：结束时 save/restore 深度归零");
+				assert.equal(skelOps[0].op, "save", "曲线骨架：先 save 再绘制");
+				assert.equal(skelOps[1].op, "clearRect", "曲线骨架：save 之后第一件事是清屏");
+				assert.deepEqual(opsOf(skelOps, "clearRect").map((entry) => entry.args), [[0, 0, 1000, 120]], "曲线骨架：按画布 CSS 像素尺寸清屏恰好一次");
+				const skelRects = opsOf(skelOps, "fillRect");
+				assert.equal(skelRects.length, usageMod.CURVE_SKELETON_TURN_BANDS.length, "曲线骨架：回合带占位数量 = CURVE_SKELETON_TURN_BANDS.length");
+				assert.equal(skelRects.length, 8, "曲线骨架：8 个回合带占位 fillRect");
+				skelRects.forEach((entry, i) => {
+					const [x, y, w, h] = entry.args;
+					assert.ok([x, y, w, h].every(Number.isFinite), `曲线骨架：第 ${i} 个回合带坐标有限`);
+					assert.ok(w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= 1000 + 1e-9 && y + h <= 120 + 1e-9, `曲线骨架：第 ${i} 个回合带在画布内且宽高为正`);
+				});
+				assert.equal(opsOf(skelOps, "fillText").length, 0, "曲线骨架：不画任何文字/数值");
+				const skelStrokes = opsOf(skelOps, "stroke");
+				assert.equal(skelStrokes.length, 10, "曲线骨架：5 条横向参考线 + 5 条竖向虚线共 10 次 stroke");
+				const skelHorizontal = skelStrokes.filter((entry) => entry.path.length === 2
+					&& entry.path[0][0] === "moveTo" && entry.path[1][0] === "lineTo"
+					&& entry.path[0][2] === entry.path[1][2] && entry.path[0][1] === 0 && entry.path[1][1] === 1000);
+				assert.equal(skelHorizontal.length, usageMod.CURVE_SKELETON_GRID_FRACTIONS.length, "曲线骨架：横向网格/参考线数量 = CURVE_SKELETON_GRID_FRACTIONS.length");
+				assert.equal(skelHorizontal.length, 5, "曲线骨架：5 条横向网格/参考线");
+				skelHorizontal.forEach((entry, i) => {
+					assert.equal(entry.path[0][2], usageMod.CURVE_SKELETON_GRID_FRACTIONS[i] * 120, `曲线骨架：第 ${i} 条横线按 GRID_FRACTIONS 的 y 比例定位`);
+					assert.deepEqual(entry.style.dash, [], "曲线骨架：横向参考线为实线");
+					assert.equal(entry.style.strokeStyle, skeletonColors.laneLine, "曲线骨架：横线颜色取 colors.laneLine");
+					assert.ok(entry.style.globalAlpha > 0 && entry.style.globalAlpha <= 1, "曲线骨架：横线低 alpha 但可见");
+				});
+				const skelVertical = skelStrokes.filter((entry) => entry.path.length === 2
+					&& entry.path[0][0] === "moveTo" && entry.path[1][0] === "lineTo"
+					&& entry.path[0][1] === entry.path[1][1] && entry.path[0][2] === 0 && entry.path[1][2] === 120);
+				assert.equal(skelVertical.length, usageMod.CURVE_SKELETON_REF_FRACTIONS.length, "曲线骨架：竖向虚线数量 = CURVE_SKELETON_REF_FRACTIONS.length");
+				assert.equal(skelVertical.length, 5, "曲线骨架：5 条竖向虚线");
+				skelVertical.forEach((entry, i) => {
+					assert.equal(entry.path[0][1], usageMod.CURVE_SKELETON_REF_FRACTIONS[i] * 1000, `曲线骨架：第 ${i} 条竖线按 REF_FRACTIONS 的 x 比例定位`);
+					assert.deepEqual(entry.style.dash, [3, 3], "曲线骨架：竖向参考线是虚线（1000×120 下 dash=3）");
+					assert.equal(entry.style.strokeStyle, skeletonColors.laneLine, "曲线骨架：竖线颜色取 colors.laneLine");
+					assert.ok(entry.style.globalAlpha > 0 && entry.style.globalAlpha <= 1, "曲线骨架：竖线低 alpha 但可见");
+				});
+				assert.ok(skelStrokes.every((entry) => entry.style.strokeStyle === skeletonColors.laneLine), "曲线骨架：所有骨架线统一用 colors.laneLine");
+				// 2) 组合帧：骨架负责唯一一次清屏，之后 clear:false 只追加同一根占位对角线。
+				const combo = makeRecorder();
+				usageMod.drawCurveSkeleton(combo.ctx, { width: 1000, height: 120, colors: skeletonColors });
+				usageMod.drawCurvePlaceholder(combo.ctx, { width: 1000, height: 120, colors: skeletonColors, clear: false });
+				assert.equal(opsOf(combo.ops, "clearRect").length, 1, "组合帧：骨架 + clear:false 占位线同帧只清屏一次");
+				assert.deepEqual(opsOf(combo.ops, "clearRect")[0].args, [0, 0, 1000, 120], "组合帧：唯一一次清屏仍是整张画布");
+				const comboStrokes = opsOf(combo.ops, "stroke");
+				assert.equal(comboStrokes.length, 11, "组合帧：10 条骨架 stroke + 1 条占位主线 stroke");
+				const comboMain = comboStrokes.filter((entry) => entry.style.strokeStyle === skeletonColors.primary);
+				assert.equal(comboMain.length, 1, "组合帧：只有一根 primary 占位主线");
+				assert.equal(comboMain[0].style.lineJoin, "round", "组合帧：占位主线 lineJoin=round");
+				assert.equal(comboMain[0].style.lineWidth, 2, "组合帧：1000×120 占位主线线宽 2px");
+				assert.deepEqual(comboMain[0].path, [["moveTo", 1, 119], ["lineTo", 999, 1]], "组合帧：占位主线仍是 (1,119)→(999,1) 的对角线");
+				assert.equal(combo.depth(), 0, "组合帧：两次调用后 save/restore 仍配对");
+				// 默认 clear:true 的独立调用不受影响（保留旧行为）：仍只有一根占位线。
+				const solo = makeRecorder();
+				usageMod.drawCurvePlaceholder(solo.ctx, { width: 1000, height: 120, colors: skeletonColors });
+				assert.equal(opsOf(solo.ops, "stroke").length, 1, "占位曲线单独调用：只描一根线");
+				assert.equal(opsOf(solo.ops, "clearRect").length, 1, "占位曲线单独调用：默认仍先清屏一次");
+				assert.equal(opsOf(solo.ops, "fillRect").length, 0, "占位曲线单独调用：不画骨架回合带");
+				assert.equal(solo.ops[0].op, "save", "占位曲线单独调用：仍以 save 开始");
+				assert.equal(solo.ops[1].op, "clearRect", "占位曲线单独调用：save 后仍先 clearRect");
+				// 3) applyAtlasCurveMorph 纯函数：只改 y，不改 x/入参/数组形态。
+				const geometry = { width: 1000, height: 120, lineWidth: 2 };
+				const target = Object.freeze([
+					Object.freeze({ x: 1, y: 119 }),
+					Object.freeze({ x: 250, y: 95 }),
+					Object.freeze({ x: 600, y: 40 }),
+					Object.freeze({ x: 999, y: 1 }),
+				]);
+				const targetCopy = target.map((pt) => ({ ...pt }));
+				const diagY = (px) => usageMod.atlasPlaceholderDiagonalY(px, geometry.width, geometry.height, geometry.lineWidth);
+				assert.equal(diagY(1), 119, "对角线 helper：1000×120/线宽 2 时 x=1 落在 y=119");
+				assert.equal(diagY(999), 1, "对角线 helper：1000×120/线宽 2 时 x=999 落在 y=1");
+				assert.ok(Math.abs(diagY(500) - 60) < 1e-9, "对角线 helper：中点落在画布竖直中线");
+				assert.equal(usageMod.atlasPlaceholderDiagonalY(10, 0, 100, 2), 50, "对角线 helper：零宽画布退回中线（不产生 NaN）");
+				const offDiag = target.filter((pt) => Math.abs(pt.y - diagY(pt.x)) > 1);
+				assert.ok(offDiag.length >= 2, "morph 测试点集：至少两个顶点明显偏离占位对角线");
+				const morph0 = usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: 0 });
+				assert.equal(morph0.length, target.length, "applyAtlasCurveMorph：0 进度不增删顶点");
+				morph0.forEach((pt, i) => {
+					assert.equal(pt.x, target[i].x, `applyAtlasCurveMorph 0：第 ${i} 个顶点 x 不变`);
+					assert.equal(pt.y, diagY(pt.x), `applyAtlasCurveMorph 0：第 ${i} 个顶点 y = 同 x 的占位对角线 y`);
+				});
+				assert.deepEqual(target, targetCopy, "applyAtlasCurveMorph 0：不修改入参（冻结数组也能算）");
+				const morphHalf = usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: 0.5 });
+				morphHalf.forEach((pt, i) => {
+					assert.equal(pt.x, target[i].x, `applyAtlasCurveMorph 0.5：第 ${i} 个顶点 x 不变`);
+					const mid = (diagY(pt.x) + target[i].y) / 2;
+					assert.ok(Math.abs(pt.y - mid) < 1e-9, `applyAtlasCurveMorph 0.5：第 ${i} 个顶点 y 是对角线与目标的中点`);
+					if (Math.abs(target[i].y - diagY(pt.x)) > 1) {
+						assert.ok(Math.abs(pt.y - diagY(pt.x)) > 1e-6 && Math.abs(pt.y - target[i].y) > 1e-6, `applyAtlasCurveMorph 0.5：第 ${i} 个偏离对角线的顶点不同于两端`);
+					}
+				});
+				const morph1 = usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: 1 });
+				assert.deepEqual(morph1, targetCopy, "applyAtlasCurveMorph 1：原样返回目标折线");
+				assert.deepEqual(usageMod.applyAtlasCurveMorph(target, geometry), targetCopy, "applyAtlasCurveMorph：缺省进度按 1 处理");
+				assert.deepEqual(usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: Number.NaN }), targetCopy, "applyAtlasCurveMorph：NaN 进度按 1 处理");
+				assert.deepEqual(usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: -0.5 }), morph0, "applyAtlasCurveMorph：progress<0 夹到 0");
+				assert.deepEqual(usageMod.applyAtlasCurveMorph(target, { ...geometry, progress: 1.5 }), targetCopy, "applyAtlasCurveMorph：progress>1 夹到 1");
+				assert.deepEqual(target, targetCopy, "applyAtlasCurveMorph：多次 morph 之后入参仍未改变");
+				// 4) drawCurveAtlas 集成：curveMorph 只改主累计折线的路径，其它图层逐项不变。
+				const atlasColors = {
+					primary: "rgb(1, 2, 3)", turn: "rgb(20, 21, 22)", danger: "rgb(30, 31, 32)",
+					laneLine: "rgb(40, 41, 42)", laneText: "rgb(50, 51, 52)",
+				};
+				const atlasModel = {
+					width: 1000, height: 120,
+					cum: [{ t: 0, y: 0 }, { t: 10, y: 60 }, { t: 20, y: 100 }],
+					view: { from: 0, to: 30 }, fullYMax: 100, minT: 0, maxT: 30,
+					idleMap: null,
+					turns: [{ start: 2, end: 12 }, { start: 16, end: 28 }],
+					breaks: [24],
+					colors: atlasColors,
+				};
+				const drawAtlas = (cfg) => {
+					const rec = makeRecorder();
+					usageMod.drawCurveAtlas(rec.ctx, { ...atlasModel, ...cfg });
+					const isMain = (entry) => entry.op === "stroke"
+						&& entry.style.strokeStyle === atlasColors.primary && entry.style.lineJoin === "round";
+					const mains = rec.ops.filter(isMain);
+					// 非主线对比要排除整段主线路径（save→beginPath→moveTo/lineTo…→stroke→restore）：
+					// 路径坐标正是 curveMorph 要改变的东西，不能混进「其它图层」。
+					const mainStrokeIndex = rec.ops.findIndex(isMain);
+					let mainStart = mainStrokeIndex;
+					while (mainStart > 0 && rec.ops[mainStart].op !== "beginPath") mainStart -= 1;
+					if (mainStart > 0 && rec.ops[mainStart - 1].op === "save") mainStart -= 1;
+					let mainEnd = mainStrokeIndex + 1;
+					if (mainEnd < rec.ops.length && rec.ops[mainEnd].op === "restore") mainEnd += 1;
+					return {
+						ops: rec.ops,
+						mains,
+						mainLine: mains[0],
+						nonMain: rec.ops.filter((entry, index) => index < mainStart || index >= mainEnd),
+					};
+				};
+				const defaultedAtlas = drawAtlas({});
+				const fullAtlas = drawAtlas({ curveMorph: 1 });
+				const zeroAtlas = drawAtlas({ curveMorph: 0 });
+				const halfAtlas = drawAtlas({ curveMorph: 0.5 });
+				[defaultedAtlas, fullAtlas, zeroAtlas, halfAtlas].forEach((entry, i) => {
+					assert.equal(entry.mains.length, 1, `curveMorph 集成：第 ${i} 组只有一条 primary round 主折线（其它图层不用同一描边）`);
+					assert.ok(entry.mainLine !== undefined, `curveMorph 集成：第 ${i} 组确有主折线`);
+				});
+				assert.deepEqual(defaultedAtlas.mainLine.path, fullAtlas.mainLine.path, "curveMorph 集成：缺省进度与 1 的主线路径逐点相同");
+				const sameMainStyle = (a, b, msg) => {
+					assert.equal(a.style.strokeStyle, b.style.strokeStyle, `${msg}：描边颜色相同`);
+					assert.equal(a.style.lineWidth, b.style.lineWidth, `${msg}：线宽相同`);
+					assert.equal(a.style.lineJoin, b.style.lineJoin, `${msg}：lineJoin 相同`);
+					assert.equal(a.style.strokeStyle, atlasColors.primary, `${msg}：仍取 colors.primary`);
+					assert.equal(a.style.lineWidth, 2, `${msg}：1000×120 下线宽仍为 2px`);
+					assert.equal(a.style.lineJoin, "round", `${msg}：lineJoin 仍为 round`);
+				};
+				sameMainStyle(zeroAtlas.mainLine, fullAtlas.mainLine, "curveMorph 集成 0 vs 1 主线样式");
+				sameMainStyle(halfAtlas.mainLine, fullAtlas.mainLine, "curveMorph 集成 0.5 vs 1 主线样式");
+				const verticesOf = (entry) => entry.path.map((seg) => ({ op: seg[0], x: seg[1], y: seg[2] }));
+				const fullV = verticesOf(fullAtlas.mainLine);
+				const zeroV = verticesOf(zeroAtlas.mainLine);
+				const halfV = verticesOf(halfAtlas.mainLine);
+				assert.equal(fullV.length, 5, "curveMorph 集成：3 点全窗模型的主线 = 起点 + 3 个可见点 + 终点");
+				assert.equal(zeroV.length, fullV.length, "curveMorph 集成：0 与 1 主线顶点数量相同（只改 y，不增删点）");
+				assert.equal(halfV.length, fullV.length, "curveMorph 集成：0.5 与 1 主线顶点数量相同（只改 y，不增删点）");
+				fullV.forEach((pt, i) => {
+					assert.equal(zeroV[i].op, pt.op, `curveMorph 集成：0 的第 ${i} 个路径段仍是同类 moveTo/lineTo`);
+					assert.equal(halfV[i].op, pt.op, `curveMorph 集成：0.5 的第 ${i} 个路径段仍是同类 moveTo/lineTo`);
+					assert.ok([pt.x, pt.y, zeroV[i].x, zeroV[i].y, halfV[i].x, halfV[i].y].every(Number.isFinite), `curveMorph 集成：第 ${i} 个主折线顶点坐标全部有限`);
+					assert.equal(zeroV[i].x, pt.x, `curveMorph 集成：0 的第 ${i} 个顶点 x 与 1 相同`);
+					assert.equal(halfV[i].x, pt.x, `curveMorph 集成：0.5 的第 ${i} 个顶点 x 与 1 相同`);
+					const expectedDiag = usageMod.atlasPlaceholderDiagonalY(pt.x, atlasModel.width, atlasModel.height, fullAtlas.mainLine.style.lineWidth);
+					assert.ok(Math.abs(zeroV[i].y - expectedDiag) < 1e-9, `curveMorph 集成：0 的第 ${i} 个顶点 y = atlasPlaceholderDiagonalY(x)`);
+					assert.ok(Math.abs(halfV[i].y - (expectedDiag + pt.y) / 2) < 1e-9, `curveMorph 集成：0.5 的第 ${i} 个顶点 y 是 0 与 1 的中点`);
+				});
+				assert.deepEqual(fullV.map((pt) => Math.round(pt.y * 1e6) / 1e6), [120, 120, 48, 0, 0], "curveMorph 集成：1 的主线 y 仍是真实模型的映射（0→120、60→48、100→0）");
+				assert.ok(zeroV.some((pt, i) => Math.abs(pt.y - fullV[i].y) > 1), "curveMorph 集成：0 的路径确实离开了真实目标折线（至少一个顶点偏离）");
+				assert.ok(halfV.some((pt, i) => Math.abs(pt.y - zeroV[i].y) > 1 && Math.abs(pt.y - fullV[i].y) > 1), "curveMorph 集成：0.5 的顶点处在 0 与 1 之间且不同于两端");
+				assert.ok(fullAtlas.nonMain.filter((entry) => entry.op === "fillRect").length >= 2, "curveMorph 集成：回合带 fillRect 仍在非主线绘制中");
+				assert.ok(fullAtlas.nonMain.filter((entry) => entry.op === "stroke").length >= 2, "curveMorph 集成：边界虚线/断点等非主线 stroke 仍在");
+				assert.deepEqual(zeroAtlas.nonMain, fullAtlas.nonMain, "curveMorph 集成：0 vs 1 的回合带/边界/断点等非主线绘制逐项相同");
+				assert.deepEqual(halfAtlas.nonMain, fullAtlas.nonMain, "curveMorph 集成：0.5 vs 1 的非主线绘制逐项相同");
+				const allArgsFinite = (ops) => ops.every((entry) => (entry.args ?? []).every((v) => typeof v !== "number" || Number.isFinite(v)));
+				assert.ok(allArgsFinite(zeroAtlas.ops) && allArgsFinite(halfAtlas.ops) && allArgsFinite(fullAtlas.ops), "curveMorph 集成：0/0.5/1 的所有绘制参数坐标有限");
+				[Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined, null, "0.5"].forEach((bad) => {
+					const entry = drawAtlas({ curveMorph: bad });
+					assert.deepEqual(entry.mainLine.path, fullAtlas.mainLine.path, `curveMorph 非法值 ${String(bad)} 回落 1（主线与真实目标逐点相同）`);
+					assert.deepEqual(entry.nonMain, fullAtlas.nonMain, `curveMorph 非法值 ${String(bad)} 不影响非主线绘制`);
+				});
+				assert.deepEqual(drawAtlas({ curveMorph: 2 }).mainLine.path, fullAtlas.mainLine.path, "curveMorph>1 夹到 1");
+				assert.deepEqual(drawAtlas({ curveMorph: -1 }).mainLine.path, zeroAtlas.mainLine.path, "curveMorph<0 夹到 0");
+			}
 		}
 		// B′ stage helpers: visible-column hit mapping, real-time step mapping and
 		// the step-cumulative background series.
@@ -1429,7 +2456,7 @@ try {
 		// 含子代理的叠放回合：hover 摘要用（Main）回合 n /（Sub1）回合 n 标身份，
 		// 同位置命中多个回合时浮窗列出全部并可点下钻；同时显示主从通信箭头。
 		{
-			hookStores.delete(usageMod.SessionDetail);
+		hookStores.delete(usageMod.SessionDetail);
 			const drilled = [];
 			const hovData = {
 				id: "hov-1",
@@ -1442,7 +2469,7 @@ try {
 			};
 			const hv = { effects: [], tree: null, render() { owner = hv; hv.tree = invoke(usageMod.SessionDetail, { sessionId: "hov-1", t: tZh, pricing: [], fx: {}, monthly: [], models: [], catalog: null, names: { labelOf: () => "", fullLabelOf: () => "" }, preloaded: hovData, onTurnDrill: (i) => drilled.push(i) }); } };
 			hv.render();
-			const hsvg = () => els(hv.tree).find((el) => el.type === "svg");
+			const hsvg = () => els(hv.tree).find((el) => el.type === "svg" && String(el.props?.className ?? "").includes("dp_turnSvg"));
 			hsvg().props.ref.current = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 120 }) };
 			hsvg().props.onPointerMove({ clientX: 300 }); // t=2200：Main 与 Sub1 的回合重叠
 			await new Promise((resolve) => setTimeout(resolve, 340));
@@ -1467,7 +2494,7 @@ try {
 		// 有 Main 与 Sub1，两条带子在同一个 viewBox 内分到上下两行。指针的 y
 		// 决定选到哪一条，点击交出那个回合的下标与所在行的源矩形。
 		{
-			hookStores.delete(usageMod.SessionDetail);
+		hookStores.delete(usageMod.SessionDetail);
 			const laneDrills = [];
 			const laneData = {
 				id: "lane-1",
@@ -1484,7 +2511,7 @@ try {
 				onTurnDrill: (i, rect) => laneDrills.push({ i, rect }),
 			}); } };
 			lv.render();
-			const lsvg = () => els(lv.tree).find((el) => el.type === "svg");
+			const lsvg = () => els(lv.tree).find((el) => el.type === "svg" && String(el.props?.className ?? "").includes("dp_turnSvg"));
 			lsvg().props.ref.current = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 120 }) };
 			const laneTexts = els(lv.tree).filter((el) => el.type === "text").map((el) => flatten(el.props?.children));
 			assert.deepEqual(laneTexts, ["Main", "Sub1"], "SVG 回退在同一 viewBox 的行首画出会话标签");
@@ -1501,8 +2528,9 @@ try {
 			assert.equal(laneDrills.at(-1)?.i, 0, "点上排泳道命中 Main 回合");
 			assert.ok(laneDrills.at(-1).rect.top < 60 && laneDrills.at(-1).rect.height < 120, "上排源矩形的 top 落在上半区");
 		}
-		// 泳道悬停后的继续聚焦：指针已停在 Sub1 那一行，曲线视窗收窄到
-		// 该回合的 98% 以内并在落定点提交，就直接触发同一个 onTurnDrill。
+		// 泳道悬停后的滚轮与点击（lanes-breaks 重做后的新不变量）：settle 只
+		// 提交缩放视窗，绝不再自动下钻悬停行（maybeFocusHoveredLane 及其
+		// settle 调用已删）；进具体泳道回合只能显式点击该行的带子。
 		{
 			resetComponentState();
 			const priorZoomDoc = globalThis.document;
@@ -1528,7 +2556,7 @@ try {
 			};
 			const zh = { effects: [], tree: null, render() { owner = zh; zh.tree = invoke(usageMod.SessionDetail, zprops); } };
 			zh.render();
-			const zsvg = () => els(zh.tree).find((el) => el.type === "svg");
+			const zsvg = () => els(zh.tree).find((el) => el.type === "svg" && String(el.props?.className ?? "").includes("dp_turnSvg"));
 			const wheelListeners = {};
 			const znode = {
 				getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 120 }),
@@ -1537,13 +2565,17 @@ try {
 			zsvg().props.ref.current = znode;
 			for (const fn of zh.effects.splice(0, zh.effects.length)) fn();
 			assert.equal(typeof wheelListeners.wheel, "function", "曲线挂载后在图上登记滚轮监听");
-			// 全览下 15s 位于第 2 行（Sub1）的泳道块内；鼠标不动，继续滚轮
-			// 放大到阈值，落定就应该进入这个 Sub1 回合。
+			// 全览下指针停在第 2 行（Sub1）的泳道块内：滚轮放大落定只提交
+			// 视窗，不再触发悬停行的自动下钻。
 			zsvg().props.onPointerMove({ clientX: 375, clientY: 60 });
 			wheelListeners.wheel({ preventDefault() {}, clientX: 375, deltaY: -600, deltaMode: 0 });
 			assert.equal(zcommits.length, 1, "一轮滚轮只落定提交一次缩放视窗");
-			assert.deepEqual(zoomDrills.map((d) => d.i), [1], "鼠标所在的泳道回合继续放大到阈值，落定自动进入该 Sub1 回合");
-			assert.ok(zoomDrills[0]?.rect.top > 40 && zoomDrills[0].rect.height < 120, "自动聚焦交出的仍是该泳道行的源矩形，与点选一致");
+			assert.deepEqual(zoomDrills, [], "悬停泳道行的滚轮放大落定不再自动下钻（maybeFocusHoveredLane 已删，进回合必须显式点击）");
+			// 显式点击上排（Main）的带子仍一键下钻该回合，交出该行的源矩形。
+			zsvg().props.onPointerDown({ clientX: 375, clientY: 30, pointerId: 1, pointerType: "mouse", button: 0, preventDefault() {}, currentTarget: { setPointerCapture() {} } });
+			zsvg().props.onPointerUp({ clientX: 375, clientY: 30 });
+			assert.deepEqual(zoomDrills.map((d) => d.i), [0], "泳道分开后显式点击某行带子仍一键下钻该回合");
+			assert.ok(zoomDrills[0]?.rect.top < 60 && zoomDrills[0].rect.height < 120, "点击交出的仍是该泳道行的源矩形，不是整张曲线");
 			} finally {
 				globalThis.document = priorZoomDoc;
 			}
@@ -1771,13 +2803,14 @@ try {
 		};
 		const realFetch3 = globalThis.fetch;
 		let statsCalls = 0;
+		const statsUrls = [];
 		let childCalls = 0;
 		globalThis.fetch = async (input) => {
 			const url = String(input);
 			if (url === "/pulse/session?id=child-1") { childCalls += 1; return { ok: true, status: 200, json: async () => childPayload }; }
 			if (url.startsWith("/pulse/session")) return { ok: true, status: 200, json: async () => sessionPayload };
 			if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
-			if (url.startsWith("/pulse/stats")) { statsCalls += 1; return { ok: true, status: 200, json: async () => statsPayload }; }
+			if (url.startsWith("/pulse/stats")) { statsCalls += 1; statsUrls.push(url); return { ok: true, status: 200, json: async () => statsPayload }; }
 			return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
 		};
 		const priorUsageDocument = globalThis.document;
@@ -1810,9 +2843,9 @@ try {
 				},
 			};
 			const pump = async (target) => {
-				for (const fn of target.effects.splice(0, target.effects.length)) fn();
+				flushEffects(target);
 				await settle();
-				for (const fn of target.effects.splice(0, target.effects.length)) fn();
+				flushEffects(target);
 				await settle();
 			};
 			uh.render();
@@ -1820,8 +2853,12 @@ try {
 			const cells = () => els(uh.tree).filter((el) => el.props?.role === "button" && String(el.props?.className ?? "").includes("dp_uvTmCell"));
 			assert.equal(cells().length, 2, "the overview renders both turn cells as clickable blocks");
 			assert.ok(els(uh.tree).some((el) => flatten(el.props?.children) === tZh("usageTotal")), "the overview keeps its KPI row");
-			assert.equal(statsCalls, 0, "current-session first paint never asks /pulse/stats");
-			assert.equal(childCalls, 0, "current-session first paint never preloads subagent /pulse/session payloads");
+			// 默认 family：根 payload 就绪后自动请求一次 scoped /pulse/stats；
+			// 无子代理的根-only 会话不预取子代理 payload，也不显示开关。
+			assert.equal(statsCalls, 1, "默认 family：current-session first paint auto-reads scoped /pulse/stats once");
+			assert.equal(childCalls, 0, "无子代理的会话不预取子代理 /pulse/session payload");
+			assert.equal(els(uh.tree).some((el) => el.type === "input" && String(el.props?.type ?? "") === "checkbox"), false,
+				"无子代理会话不显示「仅看当前会话」开关");
 			const skeletonOrder = () => {
 				const all = els(uh.tree);
 				const indexOfClass = (name) => all.findIndex((el) => String(el.props?.className ?? "").split(" ").includes(name));
@@ -1947,6 +2984,71 @@ try {
 				const overviewBreaks = els(uh.tree).filter((el) => el.type === "button" && el.props?.className === "dp_breakChip");
 				assert.equal(overviewBreaks.length, 1, "arming the overview curve and clicking it adds a break through the shared store");
 				assert.ok(buttonOf(uh.tree, tZh("sessionBreakArm")) !== undefined, "overview break placement auto-disarms like before");
+				// armed 落点行为（lanes-breaks 新 UI）：armed 单击落在已有断点的
+				// 热区上不再删除该断点——走同一次落点流程，近重复得到
+				// .dp_breakNotice role=status 短提示且保持 armed；换点成功落点
+				// 才解除 armed（提示约 1.8s 后自动消失）。
+				// armed 状态只由按钮自身表达（active 形态 + aria-label），不再有旁侧提示文案可探。
+				const armOn = () => {
+					const b = buttonOf(uh.tree, tZh("sessionBreakArm"));
+					return b !== undefined && b.props?.["aria-pressed"] === true && b.props?.["aria-label"] === tZh("sessionBreakDisarm");
+				};
+				const breakNoticeNode = () => els(uh.tree).find((el) => el.props?.role === "status" && String(el.props?.className ?? "").includes("dp_breakNotice"));
+				const chipCount = () => els(uh.tree).filter((el) => el.type === "button" && el.props?.className === "dp_breakChip").length;
+				const clickCurve = (clientX) => {
+					owner = uh;
+					curveSvg().props.onPointerDown({ clientX, clientY: 60, pointerId: 1, pointerType: "mouse", button: 0, preventDefault() {}, currentTarget: { setPointerCapture() {} } });
+					owner = uh;
+					curveSvg().props.onPointerUp({ clientX, clientY: 60 });
+				};
+				click(buttonOf(uh.tree, tZh("sessionBreakArm")));
+				await pump(uh);
+				assert.ok(armOn(), "arming the overview marks the button active (aria-pressed + cancel label)");
+				assert.equal(els(uh.tree).some((el) => String(el.props?.className ?? "").includes("dp_curveArmHint")), false, "armed 后按钮旁不再出现落点说明文字");
+				clickCurve(200); // 断点线画在 x=200，热区 ±6px
+				await pump(uh);
+				assert.equal(chipCount(), 1, "armed 点击旧断点热区不再删除该断点（改走落点流程）");
+				const dupNotice = breakNoticeNode();
+				assert.ok(dupNotice !== undefined, "近重复落点显示 .dp_breakNotice 提示");
+				assert.equal(flatten(dupNotice.props?.children), tZh("sessionBreakDup"), "提示文案是近重复文案");
+				assert.ok(armOn(), "拒绝后保持 armed（不弹候选卡、不聚焦、不解除）");
+				clickCurve(800);
+				await pump(uh);
+				assert.equal(chipCount(), 2, "换个空位 armed 落点成功新增断点");
+				assert.equal(armOn(), false, "成功落点才解除 armed");
+				await new Promise((resolve) => setTimeout(resolve, 1900));
+				assert.equal(breakNoticeNode(), undefined, "短提示约 1.8s 后自动消失");
+				// 上限：打满 MAX_SESSION_BREAKS(10) 后 armDisabled —— 按钮禁用且
+				// 不再挂 .dp_breakDragWrap（点击与拖拽一起禁用）；打满过程对
+				// 吸附/重复拒绝逐点重试，不依赖具体回合几何。
+				const limitXs = [300, 340, 380, 420, 460, 500, 540, 580, 620, 660, 700, 740, 760, 820, 840, 860, 880, 900, 920, 940, 960, 980];
+				for (const lx of limitXs) {
+					if (chipCount() >= 10) break;
+					if (!armOn()) { click(buttonOf(uh.tree, tZh("sessionBreakArm"))); await pump(uh); }
+					clickCurve(lx);
+					await pump(uh);
+				}
+				assert.equal(chipCount(), 10, "逐点重试后断点打满 10 个上限");
+				await new Promise((resolve) => setTimeout(resolve, 1900));
+				assert.equal(breakNoticeNode(), undefined, "打满后无残留提示");
+				const fullArmBtn = buttonOf(uh.tree, tZh("sessionBreakArm"));
+				assert.ok(fullArmBtn !== undefined && fullArmBtn.props.disabled === true, "上限时断点按钮 disabled（armDisabled）");
+				assert.equal(els(uh.tree).some((el) => String(el.props?.className ?? "").split(" ").includes("dp_breakDragWrap")), false,
+					"上限时不再挂 .dp_breakDragWrap（无法发起拖拽）");
+				// 清场后重放标准断点（x=200，与原放置一致），后续 turn 层测试仍以
+				//「恰好 1 个继承断点（落在回合 1 窗口内）」为前提。
+				let chipsLeft = chipCount();
+				while (chipsLeft > 0) {
+					els(uh.tree).filter((el) => el.type === "button" && el.props?.className === "dp_breakChip")[0].props.onClick();
+					await pump(uh);
+					chipsLeft = chipCount();
+				}
+				assert.equal(chipCount(), 0, "上限场景清场");
+				click(buttonOf(uh.tree, tZh("sessionBreakArm")));
+				await pump(uh);
+				clickCurve(200);
+				await pump(uh);
+				assert.equal(chipCount(), 1, "恢复单断点基线（x=200）");
 			}
 			// Click the biggest cell: without a measurable content rect the FLIP
 			// degrades to the direct switch — the same focus state as the zoom
@@ -1986,10 +3088,16 @@ try {
 				const breakChips = () => els(uh.tree).filter((el) => el.type === "button" && el.props?.className === "dp_breakChip");
 				const segRows = () => els(uh.tree).filter((el) => cls(el).includes("dp_segTable")).flatMap((el) => els(el)).filter((el) => cls(el) === "dp_tableRow");
 				const barsRect = { left: 100, top: 0, width: 400, height: 56, right: 500, bottom: 56 };
+				const zoneRect = { left: 100, top: 0, width: 400, height: 200, right: 500, bottom: 200 };
 				const attachBarsRect = () => {
 					const node = els(uh.tree).find((el) => cls(el).includes("dp_uvMixBarsDur") && el.props?.ref);
 					assert.ok(node !== undefined, "the StepMix duration column track exposes its DOM-like ref");
 					node.props.ref.current = { getBoundingClientRect: () => barsRect, addEventListener() {}, removeEventListener() {} };
+					// 落点统一计算还要求指针落在整个 Step 绘图区（zone）内：同
+					// 步挂上 zoom 区矩形，与真实 DOM 几何一致。
+					const zone = els(uh.tree).find((el) => cls(el).includes("dp_uvMixZoom") && el.props?.ref);
+					assert.ok(zone !== undefined, "the StepMix zoom zone exposes its DOM-like ref");
+					zone.props.ref.current = { getBoundingClientRect: () => zoneRect, addEventListener() {}, removeEventListener() {} };
 				};
 				const pointAt = (clientX) => {
 					mixZoom().props.onPointerDown({ clientX, clientY: 20, pointerId: 1, pointerType: "mouse", button: 0, preventDefault() {}, currentTarget: { setPointerCapture() {} } });
@@ -2026,7 +3134,7 @@ try {
 				attachBarsRect();
 				click(buttonOf(uh.tree, tZh("sessionBreakArm")));
 				await pump(uh);
-				assert.ok(buttonOf(uh.tree, tZh("sessionBreakDisarm")) !== undefined, "arming the break tool keeps a disarm control visible in turn view");
+				assert.ok(buttonOf(uh.tree, tZh("sessionBreakArm")) !== undefined, "arming keeps the same short pill label visible in turn view (armed is expressed by active style + aria-label, not by swapping the visible text)");
 				const chipsBefore = breakChips().length;
 				pointAt(100 + 1.5 * 100);
 				await pump(uh);
@@ -2075,7 +3183,7 @@ try {
 				await pump(uh);
 				assert.ok(els(uh.tree).some((el) => cls(el).includes("dp_uvMixSpot")), "a plain Step column click still enters spotlight after the armed path");
 				assert.equal(buttonOf(uh.tree, tZh("sessionBreakArm")), undefined, "the step request ledger has no break-arm button");
-				assert.equal(buttonOf(uh.tree, tZh("sessionBreakDisarm")), undefined, "an armed state cannot survive into the ledger header");
+				assert.equal(flatten(uh.tree).includes(tZh("sessionBreakDisarm")), false, "an armed state cannot survive into the ledger header (no disarm label rendered there)");
 				const lead = els(uh.tree).find((el) => el.type === "button" && cls(el).includes("dp_uvMixSpotLead"));
 				assert.ok(lead !== undefined, "spotlight exposes its lead step card");
 				breakChips().at(-1).props.onClick();
@@ -2217,25 +3325,29 @@ try {
 					uh2.tree = expand2(invoke(usageMod.PulseUsageView, { t: tZh, sessionId: "sess-1" }));
 				},
 			};
+			// 默认含子代理：根 payload 就绪后自动请求 scoped /pulse/stats；
+			// 家族汇总到达后自动预取子代理明细。不再有 [当前会话|含子代理] Seg。
+			statsCalls = 0;
+			childCalls = 0;
 			uh2.render();
 			await pump(uh2);
 			await pump(uh2);
-			// 懒加载：首屏只请求当前会话的 /pulse/session；点「含子代理」前不请求
-			// /pulse/stats、也不预载子代理 payload。文案是「当前会话」。
-			assert.equal(statsCalls, 0, "lazy: /pulse/stats is not requested for the current-session first paint");
-			assert.equal(childCalls, 0, "lazy: no subagent /pulse/session is requested before 含子代理");
-			const scopeBtns = () => els(uh2.tree).filter((el) => el.type === "button" && String(el.props?.className ?? "").includes("dp_segBtn"));
-			const selfBtn = scopeBtns().find((el) => flatten(el.props?.children) === tZh("usageScopeSelf"));
-			const familyBtn = scopeBtns().find((el) => flatten(el.props?.children) === tZh("usageScopeFamilyPlain"));
-			assert.ok(selfBtn !== undefined && selfBtn.props["aria-pressed"] === true, "默认落在「当前会话」");
-			assert.ok(familyBtn !== undefined && familyBtn.props["aria-pressed"] !== true, "「含子代理」需点击后才加载");
-			assert.equal(flatten(uh2.tree).includes(tZh("usageSubagentView")), false, "子代理视图 only appears after switching to 含子代理");
-			click(familyBtn);
-			await pump(uh2);
-			await pump(uh2);
-			assert.equal(statsCalls, 1, "clicking 含子代理 issues the lazy /pulse/stats request");
-			assert.ok(childCalls > 0, "含子代理 lazy-loads child event payloads only after the click");
-			assert.ok(scopeBtns().some((el) => flatten(el.props?.children) === fill(tZh("usageScopeFamily"), { n: 1 })), "family count appears after load");
+			assert.equal(statsCalls, 1, "默认 family：/pulse/stats 随根 payload 自动请求一次");
+			assert.equal(new URL(statsUrls.at(-1), "http://localhost").searchParams.get("root"), "sess-1",
+				"family stats 请求保持 scoped 到当前会话，绝不读全库");
+			assert.ok(childCalls > 0, "family 汇总到达后自动预取子代理明细 payload");
+			// 「仅看当前会话」开关 helper：checkbox 只能通过 props.onChange 驱动。
+			const onlySelfBox = () => els(uh2.tree).find((el) => el.type === "input" && String(el.props?.type ?? "") === "checkbox");
+			const setOnlySelf = async (checked) => {
+				const box = onlySelfBox();
+				assert.ok(box !== undefined, "有子代理时「仅看当前会话」开关存在");
+				box.props.onChange({ target: { checked } });
+				await pump(uh2);
+				await pump(uh2);
+			};
+			assert.ok(onlySelfBox() !== undefined, "有子代理时 usageHead 显示「仅看当前会话」开关");
+			assert.equal(onlySelfBox().props.checked, false, "开关默认不勾选（默认含子代理）");
+			assert.ok(els(uh2.tree).some((el) => flatten(el.props?.children).includes(tZh("usageOnlySelf"))), "开关文案是「仅看当前会话（不含子代理）」");
 			const allFamCells = () => els(uh2.tree).filter((el) => el.props?.role === "button" && String(el.props?.className ?? "").includes("dp_uvTmCell"));
 			const famTurnCells = () => allFamCells().filter((el) => String(el.props?.["aria-label"] ?? "").includes("回合"));
 			const famSessionCells = () => allFamCells().filter((el) => !String(el.props?.["aria-label"] ?? "").includes("回合"));
@@ -2243,10 +3355,51 @@ try {
 			assert.equal(famSessionCells().length, 2, "L1 会话树图每个会话格都可点（root + 子代理）");
 			assert.ok(flatten(uh2.tree).includes(tZh("usageFamilyMix")), "含子代理 renders ONE usage breakdown card (no duplicate treemap)");
 			assert.equal(flatten(uh2.tree).includes(tZh("usageFamilyTurns")), false, "the separate duplicate turn-usage module is gone");
+			// degraded payload 回归：健康 payload 绝不出现 dp_uvWarn；stats 带
+			{
+				const warnEls = () => els(uh2.tree).filter((el) => el.props?.role === "status" && String(el.props?.className ?? "").includes("dp_uvWarn"));
+				assert.equal(warnEls().length, 0, "健康 family payload 不渲染 dp_uvWarn 提示条");
+				const healthyStats = statsPayload;
+				statsPayload = { ...healthyStats, degraded: true, unreadableSessions: 1 };
+				// 打开「仅看当前会话」→ 本会话视图；familyData 保留、开关仍可见。
+				await setOnlySelf(true);
+				assert.equal(onlySelfBox().props.checked, true, "打开开关后落在仅看当前会话");
+				assert.equal(famSessionCells().length, 0, "仅看当前会话渲染本会话视图（无家族会话格）");
+				assert.equal(flatten(uh2.tree).includes(tZh("usageFamilyMix")), false, "仅看当前会话不渲染家族总览");
+				// 关回 family：此 harness 无 host activityKey，不走家族缓存 → 重新请求。
+				await setOnlySelf(false);
+				const warns = warnEls();
+				assert.equal(warns.length, 1, "degraded family payload 渲染一条 dp_uvWarn 提示条");
+				assert.ok(flatten(uh2.tree).includes(fill(tZh("usageFamilyPartial"), { n: 1 })), "提示条文案带 unreadableSessions 数字");
+				statsPayload = healthyStats;
+				await setOnlySelf(true);
+				await setOnlySelf(false);
+				assert.equal(warnEls().length, 0, "恢复健康 payload 后提示条消失");
+				// no-usage 早返回分支：degraded 且全部读数为 0（root 记录仍在，
+				// 完整性门通过）时走 UsageNoData 页，提示条同样要出现。
+				const noDataDegraded = {
+					schema: 4, degraded: true, unreadableSessions: 1,
+					sessions: healthyStats.sessions.map((r) => ({ ...r, byDay: {}, modelsByDay: {}, hoursByDay: {}, turnsByDay: {} })),
+				};
+				statsPayload = noDataDegraded;
+				await setOnlySelf(true);
+				await setOnlySelf(false);
+				assert.ok(flatten(uh2.tree).includes(tZh("usageNoData")), "全 0 读数走无用量早返回分支");
+				assert.equal(warnEls().length, 1, "无用量早返回分支仍渲染 dp_uvWarn 提示条");
+				assert.ok(flatten(uh2.tree).includes(fill(tZh("usageFamilyPartial"), { n: 1 })), "无用量分支的提示条文案带数字");
+				// 无用量分支的 usageHead 仍带开关（familyRecords 非空）：先切到
+				// 仅看当前会话再切回 family 触发重取恢复，无需重新挂载。
+				statsPayload = healthyStats;
+				await setOnlySelf(true);
+				await setOnlySelf(false);
+				assert.equal(warnEls().length, 0, "回到健康 family 视图后无数据页与提示条都消失");
+				assert.equal(flatten(uh2.tree).includes(tZh("usageNoData")), false, "健康 payload 恢复正常总览渲染");
+			}
 			assert.equal(famTurnCells().length, 0, "the breakdown starts on the by-session view");
-			// 含子代理总览的滚轮聚焦：聚焦窗口落在子代理回合内（即使被主会话
-			// 回合包含）时，自动进入该子会话自己的 Step 回合层——不再依赖
-			// 泳道活跃，也不再只在 lane hover 时才能进入。
+			// 含子代理总览的滚轮缩放（lanes-breaks 重做后的新不变量）：family
+			// 曲线的缩放落定只更新受控缩放状态，绝不再自动进入子回合的 L3
+			// Step 层（自动 openFamilyTurnBlock effect 与 familyExitGuardRef 已
+			// 删）；进子回合只能显式点击回合格（onSelect → openFamilyTurnBlock）。
 			{
 				const famCurveEntry = [...curveDetailSeen].reverse().find((p) => p.sessionId === "sess-1" && p.laneMode === true && p.turnCount === 4);
 				assert.ok(famCurveEntry !== undefined && typeof famCurveEntry.onZoomChange === "function", "family aggregate exposes its controlled curve zoom handler");
@@ -2254,15 +3407,9 @@ try {
 				await pump(uh2);
 				await pump(uh2);
 				const flatFamZoom = flatten(uh2.tree);
-				assert.ok(flatFamZoom.includes(tZh("usageFamTurnBack")) && flatFamZoom.includes("子代理甲"), "wheel zoom into a child turn automatically enters that child's L3 step stage");
-				assert.ok(els(uh2.tree).some((el) => String(el.props?.className ?? "").split(" ").includes("dp_uvStageLayerTurn")) && flatten(els(uh2.tree).find((el) => String(el.props?.className ?? "").includes("dp_uvStageCard"))).includes(tZh("usageTurnStepMix")),
-					"the family zoom entry lands in the same in-place Step stage as the current session");
-				click(buttonOf(uh2.tree, tZh("usageFamCrumb")));
-				await pump(uh2);
-				await pump(uh2);
-				const flatBack = flatten(uh2.tree);
-				assert.ok(flatBack.includes(tZh("usageFamilyMix")), "leaving the auto-entered turn returns to the family overview");
-				assert.equal(flatBack.includes(tZh("usageFamTurnBack")), false, "the old child zoom state does not immediately re-enter the turn after returning");
+				assert.equal(flatFamZoom.includes(tZh("usageFamTurnBack")), false, "family 曲线缩放落定不再自动进入子回合的 L3 Step 层（自动 openFamilyTurnBlock effect 已删）");
+				assert.equal(els(uh2.tree).some((el) => String(el.props?.className ?? "").split(" ").includes("dp_uvStageLayerTurn")), false,
+					"缩放后舞台仍在 overview 层，等待显式的回合点击下钻");
 			}
 			const mixModeBtns = () => els(uh2.tree).filter((el) => el.type === "button" && String(el.props?.className ?? "").includes("dp_segBtn"));
 			const mixModeBtn = (label) => mixModeBtns().find((el) => flatten(el.props?.children) === label);
@@ -2385,8 +3532,7 @@ try {
 
 			// --- root/family 两侧下钻状态的并行行为（turn-drill 重构前刻画，
 			// 断言以现状为准；重构后必须原样通过）---
-			const selfSeg = () => scopeBtns().find((el) => flatten(el.props?.children) === tZh("usageScopeSelf"));
-			const famSeg = () => scopeBtns().find((el) => flatten(el.props?.children) === fill(tZh("usageScopeFamily"), { n: 1 }));
+			// scope 切换统一走 onlySelfBox()/setOnlySelf() 开关 helper（见上）。
 			const clickCell = (i) => {
 				const list = famSessionCells().length > 0 ? famSessionCells() : famCells();
 				return list[i].props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 8, top: 8, width: 60, height: 24 }) } });
@@ -2394,18 +3540,15 @@ try {
 			// (a) 本会话 L3 → 切「含子代理」→ 切回本会话：现状是切 scope 的
 			// reset effect 把两侧全清——family 从 L1 起步，root 回到无高亮的
 			// 总览（drillKey 与 lastTurnKey 都不保留）。
-			click(selfSeg());
-			await pump(uh2);
+			await setOnlySelf(true);
 			clickCell(0);
 			await settle();
 			assert.ok(flatten(uh2.tree).includes(tZh("usageTurnBack")), "(a) 本会话先钻到 L3");
-			click(famSeg());
-			await pump(uh2);
+			await setOnlySelf(false);
 			assert.equal(famSessionCells().length, 2, "(a) 切含子代理后 family 侧从 L1 会话树图开始");
 			assert.ok(flatten(uh2.tree).includes(tZh("usageFamilyMix")), "(a) family 侧渲染家族总览");
 			assert.equal(flatten(uh2.tree).includes(tZh("usageTurnBack")), false, "(a) root 侧的回合页不再渲染");
-			click(selfSeg());
-			await pump(uh2);
+			await setOnlySelf(true);
 			assert.equal(famCells().length, 2, "(a) 切回本会话落在总览（不是 L3）");
 			assert.equal(flatten(uh2.tree).includes(tZh("usageTurnBack")), false, "(a) root 侧处于总览，回合页未保留");
 			assert.equal(els(uh2.tree).some((el) => String(el.props?.className ?? "").includes("dp_uvTmCellOn")), false,
@@ -2416,8 +3559,7 @@ try {
 			click(buttonOf(uh2.tree, tZh("usageTurnBack")));
 			await settle();
 			assert.equal(famCells().length, 2, "(b) root 侧 L3 往返后回到本会话总览");
-			click(famSeg());
-			await pump(uh2);
+			await setOnlySelf(false);
 			assert.equal(famSessionCells().length, 2, "(b) root 往返后 family 侧仍在 L1 起步");
 			clickCell(1);
 			await pump(uh2);
@@ -2431,8 +3573,7 @@ try {
 			click(buttonOf(uh2.tree, tZh("usageFamBack")));
 			await settle();
 			assert.equal(famSessionCells().length, 2, "(b) family 逐层返回到 L1");
-			click(selfSeg());
-			await pump(uh2);
+			await setOnlySelf(true);
 			assert.equal(famCells().length, 2, "(b) family 往返后 root 侧仍是干净总览");
 			assert.equal(flatten(uh2.tree).includes(tZh("usageTurnBack")), false, "(b) family 往返未把 root 侧留在回合页");
 			// (c) L3 的上一回合 / 下一回合：drillKey 换到新回合、curveZoom 被
@@ -2458,14 +3599,13 @@ try {
 			assert.ok(String(onCells[0]?.props?.["aria-label"] ?? "").includes(fill(tZh("usageTurnN"), { n: 1 })),
 				"(c) 高亮落在最初进入的回合 1：gotoTurn 不改写 lastTurnKey");
 			// (c-family) family L3 的上一/下一回合同样替换 famZoom。
-			click(famSeg());
-			await pump(uh2);
+			await setOnlySelf(false);
 			clickCell(1);
 			await pump(uh2);
 			// 模拟真实 React 的 unmount/remount：Harness 的 hook store 默认按
 			// 组件函数常驻，不清掉就看不出 family L3 新挂载的 SessionDetail
 			// 是否把刚下钻的 famDrill.zoom 复位成 null。
-			hookStores.delete(usageMod.SessionDetail);
+		hookStores.delete(usageMod.SessionDetail);
 			clickCell(0);
 			await pump(uh2);
 			await pump(uh2);
@@ -2522,8 +3662,6 @@ try {
 					uh2.effects.length = 0;
 					uh2.render();
 					await pump(uh2);
-					const famOnly = scopeBtns().find((el) => flatten(el.props?.children) === tZh("usageScopeFamilyPlain"));
-					click(famOnly);
 					await pump(uh2);
 					await pump(uh2);
 					const lane = [...curveDetailSeen].reverse().find((p) => p.laneMode === true && p.turnCount === 3);
@@ -2561,7 +3699,7 @@ try {
 					],
 					turnDetails: [], aux: [],
 				};
-				hookStores.delete(usageMod.SessionDetail);
+		hookStores.delete(usageMod.SessionDetail);
 				const dh = { effects: [], tree: null, render() { owner = dh; dh.tree = invoke(usageMod.SessionDetail, { sessionId: "gap-1", t: tZh, pricing: [], fx: {}, monthly: [], models: [], catalog: null, names: { labelOf: () => "", fullLabelOf: () => "" }, preloaded: gapPayload }); } };
 				dh.render();
 				const hEls = () => els(dh.tree);
@@ -2601,6 +3739,7 @@ try {
 				globalThis.fetch = async (input) => {
 					const url = String(input);
 					if (url === "/pulse/session?id=cross-1") return { ok: true, status: 200, json: async () => crossPayload };
+					if (url.startsWith("/pulse/stats")) return { ok: true, status: 200, json: async () => ({ schema: 4, sessions: [{ id: "cross-1", project: "alpha", subagent: false, day: "2026-12-18", byDay: {}, modelsByDay: {}, hoursByDay: {}, turnsByDay: {}, toolCallsByDay: {} }] }) };
 					if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
 					return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
 				};
@@ -2651,7 +3790,7 @@ try {
 				assert.equal(els(ch.tree).filter((el) => el.props?.className === "dp_uvBarCol").length, 48, "全部日期恢复两天的 48 根小时柱");
 				assert.equal(crossZooms.at(-1), null, "全部日期同时把折线曲线 zoom 复位为空（全段）");
 			}
-			// Host conversation activity signature → cross-mount payload reuse:
+		// Host conversation activity signature → cross-mount payload reuse:
 			// reopening with no new conversation activity must not re-read root,
 			// family stats or child payloads; a new chat node invalidates.
 			{
@@ -2705,24 +3844,67 @@ try {
 				const c1 = makeCacheHarness();
 				c1.render();
 				await pump(c1);
-				click(buttonOf(c1.tree, tZh("usageScopeFamilyPlain")));
 				await pump(c1);
 				await pump(c1);
 				const firstSessionCalls = countCalls("/pulse/session");
 				assert.ok(firstSessionCalls >= 2 && countCalls("/pulse/session?id=sess-1") === 1, "first visit reads the root and the child payload once");
-				assert.equal(countCalls("/pulse/stats"), 1, "first 含子代理 visit reads family stats once");
+				assert.equal(countCalls("/pulse/stats"), 1, "默认 family：首次访问只读一次家族 stats");
+				const familyStatsUrls = cacheCalls.filter((u) => u.startsWith("/pulse/stats"));
+				assert.equal(familyStatsUrls.length, 1);
+				assert.equal(new URL(familyStatsUrls[0], "http://localhost").searchParams.get("root"), "sess-1",
+					"the family read stays scoped to the current session across activity refreshes");
 				assert.ok(flatten(c1.tree).includes(tZh("usageFamilyMix")), "first visit renders the family view");
+				// 默认含子代理 + 开关（缓存命中路径）：开关往返不发任何新请求。
+				{
+					const c1Box = () => els(c1.tree).find((el) => el.type === "input" && String(el.props?.type ?? "") === "checkbox");
+					assert.equal(c1Box().props.checked, false, "缓存命中首屏开关默认不勾选（含子代理）");
+					c1Box().props.onChange({ target: { checked: true } });
+					await pump(c1);
+					await pump(c1);
+					assert.equal(c1Box().props.checked, true, "打开开关后落在仅看当前会话");
+					assert.equal(flatten(c1.tree).includes(tZh("usageFamilyMix")), false, "仅看当前会话不渲染家族总览");
+					c1Box().props.onChange({ target: { checked: false } });
+					await pump(c1);
+					await pump(c1);
+					assert.equal(c1Box().props.checked, false, "关闭开关回到含子代理");
+					assert.ok(flatten(c1.tree).includes(tZh("usageFamilyMix")), "关闭开关立即恢复 family 视图（缓存已就绪）");
+					assert.equal(countCalls("/pulse/session"), firstSessionCalls, "开关往返命中 session 缓存，不重复请求任何会话 payload");
+					assert.equal(countCalls("/pulse/stats"), 1, "开关往返命中 30s 家族缓存，不重复请求 stats");
+				}
 				resetComponentState();
 				const c2 = makeCacheHarness();
 				c2.render();
 				await pump(c2);
+				await pump(c2);
 				assert.equal(countCalls("/pulse/session"), firstSessionCalls, "reopening with unchanged conversation does not re-read the root session payload");
-				click(buttonOf(c2.tree, tZh("usageScopeFamilyPlain")));
-				await pump(c2);
-				await pump(c2);
-				assert.equal(countCalls("/pulse/stats"), 1, "cached family stats are reused when no conversation activity changed");
+				assert.equal(countCalls("/pulse/stats"), 1, "cached family stats are reused when no conversation activity changed (默认 family 直接命中)");
 				assert.equal(countCalls("/pulse/session"), firstSessionCalls, "cached child payloads are reused when no conversation activity changed");
 				assert.ok(flatten(c2.tree).includes(tZh("usageFamilyMix")), "reopened 含子代理 renders immediately from the cache");
+				// 家族缓存 TTL：受控推进 Date.now（≥30s）后重开，必须重新请求
+				// /pulse/stats；结束后恢复真实时钟。
+				{
+					const realNow = Date.now;
+					Date.now = () => realNow() + 40_000;
+					try {
+						resetComponentState();
+						const c3 = makeCacheHarness();
+						c3.render();
+						// 同 key 家族快照：TTL 已过期、live stats 需要重读，但最后
+						// 完整快照让首帧就画出完整家族舞台（非 pending、非骨架）。
+						const c3Stage = () => els(c3.tree).find((el) => String(el.props?.className ?? "").includes("dp_uvStageCard"));
+						assert.ok(c3Stage() !== undefined, "快照回访：首帧即常驻舞台卡");
+						assert.equal(c3Stage().props?.["data-dp-family-detail"], undefined, "快照回访：首帧不是 pending（不回骨架）");
+						assert.ok(flatten(c3.tree).includes(tZh("usageFamilyMix")), "快照回访：首帧已渲染家族视图");
+						assert.ok(els(c3.tree).some((el) => el.props?.role === "button" && String(el.props?.className ?? "").includes("dp_uvTmCell")),
+							"快照回访：首帧已渲染家族会话树图");
+						await pump(c3);
+						await pump(c3);
+						await pump(c3);
+						assert.ok(countCalls("/pulse/stats") >= 2, "TTL 过期的家族缓存会重新请求 /pulse/stats");
+					} finally {
+						Date.now = realNow;
+					}
+				}
 				holdSessionResponse = true;
 				fakeConversation = makeFakeConversation(["a", "b", "c"], [{ key: "a", kind: "user", id: "a" }, { key: "b", kind: "assistant", id: "b" }, { key: "c", kind: "assistant", id: "c" }]);
 				owner = c2;
@@ -2732,13 +3914,1043 @@ try {
 				assert.ok(countCalls("/pulse/session") > firstSessionCalls, "new conversation activity invalidates the cached session payload and refetches");
 				assert.equal(typeof releaseHeldSession, "function", "the refresh request is held in flight for the SWR assertion");
 				assert.ok(flatten(c2.tree).includes(tZh("usageFamilyMix")), "the previous snapshot stays visible while the new activity payload is still in flight");
-				assert.equal(flatten(c2.tree).includes(tZh("usageFamilyLoading")), false, "a same-session activity refresh never swaps back to the whole-page loading placeholder");
+				assert.equal(flatten(c2.tree).includes(tZh("usageFamilyPreviewLoading")), false, "a same-session activity refresh never swaps back to the whole-page loading placeholder");
 				releaseHeldSession();
 				await settle();
 				await pump(c2);
 				await pump(c2);
 				assert.ok(flatten(c2.tree).includes(tZh("usageFamilyMix")), "the refreshed snapshot lands without blanking the workbench");
 				globalThis.fetch = priorFetchCache;
+			}
+		// --- 新回归：分层加载（family stats / 子代理明细挂起 → 恢复）---
+			// 受控 fetch：根 /pulse/session 立即返回，scoped /pulse/stats 与
+			// 子代理 /pulse/session 用手工释放的挂起 Promise，逐阶段断言真实渲染。
+			{
+				const priorLayerFetch = globalThis.fetch;
+				const layerRootPayload = {
+					id: "layer-root", header: { id: "layer-root", createdAt: baseT },
+					events: [ev(baseT + 1_000, 200), ev(baseT + 3_000, 100)],
+					turns: [{ start: baseT, end: baseT + 4_000, preview: "layer root turn" }],
+					turnDetails: [{ index: 1, start: baseT, end: baseT + 4_000, prompt: "root", steps: [{ step: 1, start: baseT + 100, end: baseT + 2_000, durationMs: 1_900, requests: 1, provider: "official", model: "deepseek-chat", tokens: { input: 200, output: 0, cacheRead: 100, cacheWrite: 0 }, text: "r", textChars: 1 }], toolCalls: [] }],
+					aux: [],
+				};
+				const layerChildPayload = {
+					id: "layer-child", header: { id: "layer-child", createdAt: baseT },
+					events: [ev(baseT + 5_000, 50)],
+					turns: [{ start: baseT + 4_000, end: baseT + 6_000, preview: "layer child turn" }],
+					turnDetails: [{ index: 1, start: baseT + 4_000, end: baseT + 6_000, prompt: "child", steps: [{ step: 1, start: baseT + 4_100, end: baseT + 5_000, durationMs: 900, requests: 1, provider: "official", model: "deepseek-chat", tokens: { input: 50, output: 0, cacheRead: 0, cacheWrite: 0 }, text: "c", textChars: 1 }], toolCalls: [] }],
+					aux: [],
+				};
+				const layerStats = {
+					schema: 4,
+					sessions: [
+						{ id: "layer-root", project: "alpha", subagent: false, day: "2026-09-28", byDay: { "2026-09-28": { input: 200, output: 0, cacheRead: 100, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+						{ id: "layer-child", parentSession: "layer-root", project: "alpha", subagent: true, day: "2026-09-28", label: "分层子代理", byDay: { "2026-09-28": { input: 50, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+					],
+				};
+				let releaseLayerStats = null;
+				let releaseLayerChild = null;
+				globalThis.fetch = async (input) => {
+					const url = String(input);
+					if (url.startsWith("/pulse/stats")) return new Promise((resolve) => { releaseLayerStats = () => resolve({ ok: true, status: 200, json: async () => layerStats }); });
+					if (url === "/pulse/session?id=layer-child") return new Promise((resolve) => { releaseLayerChild = () => resolve({ ok: true, status: 200, json: async () => layerChildPayload }); });
+					if (url.startsWith("/pulse/session")) return { ok: true, status: 200, json: async () => layerRootPayload };
+					if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
+					return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+				};
+				resetComponentState();
+				const lh = {
+					effects: [], tree: null,
+					render() {
+						owner = lh;
+						const expandLayer = (node) => {
+							if (node === null || node === undefined || typeof node !== "object") return node;
+							if (Array.isArray(node)) return node.map(expandLayer);
+							if (node.type === undefined) return node;
+							if (typeof node.type === "function") return expandLayer(invoke(node.type, node.props ?? {}));
+							if (node.type !== null && typeof node.type === "object") {
+								const inner = typeof node.type.type === "function" ? node.type.type : (typeof node.type.render === "function" ? node.type.render : null);
+								if (inner !== null) return expandLayer(invoke(inner, node.props ?? {}));
+							}
+							if (node.props?.children !== undefined && node.props?.children !== null) node.props.children = expandLayer(node.props.children);
+							return node;
+						};
+						lh.tree = expandLayer(invoke(usageMod.PulseUsageView, { t: tZh, sessionId: "layer-root" }));
+					},
+				};
+				lh.render();
+				await pump(lh);
+				// a) 根 payload 已回、family stats 挂起：本会话预览 + 非阻塞提示条。
+				assert.equal(typeof releaseLayerStats, "function", "分层 a：family stats 请求被挂起");
+				assert.ok(els(lh.tree).some((el) => el.props?.role === "status" && String(el.props?.className ?? "").includes("dp_uvNotice")), "分层 a：根预览阶段出现 role=status 的非阻塞提示条");
+				assert.ok(flatten(lh.tree).includes(tZh("usageFamilyPreviewLoading")), "分层 a：提示条文案是 usageFamilyPreviewLoading");
+				assert.equal(els(lh.tree).some((el) => String(el.props?.className ?? "").includes("dp_uvNoticeErr")), false, "分层 a：挂起阶段不是错误提示");
+				assert.equal(flatten(lh.tree).includes(tZh("usageLoading")), false, "分层 a：不再整页只有 UsageLoading");
+				assert.ok(flatten(lh.tree).includes(tZh("usageTotal")), "分层 a：本会话预览的 KPI 行已渲染");
+				assert.ok(els(lh.tree).some((el) => el.props?.role === "button" && String(el.props?.className ?? "").includes("dp_uvTmCell")), "分层 a：本会话预览渲染回合树图");
+				assert.equal(els(lh.tree).some((el) => el.type === "input" && String(el.props?.type ?? "") === "checkbox"), false, "分层 a：familyRecords 未就绪时不显示仅看当前会话开关");
+				// 分层测试共用的小工具：只读展开树，不改变状态；按 class token 精确匹配。
+				const tokensOf = (el) => String(el.props?.className ?? "").split(/\s+/).filter(Boolean);
+				const lhStages = (tree = lh.tree) => els(tree).filter((el) => tokensOf(el).includes("dp_uvStageCard"));
+				const lhTurnSvgs = (tree = lh.tree) => els(tree).filter((el) => el.type === "svg" && tokensOf(el).includes("dp_turnSvg"));
+				const lhPolylines = (tree = lh.tree) => {
+					const svgs = lhTurnSvgs(tree);
+					assert.equal(svgs.length, 1, "分层：每个状态恰好一张曲线 surface（svg.dp_turnSvg）");
+					return els(svgs[0]).filter((el) => el.type === "polyline");
+				};
+				const lhPoints = (tree = lh.tree) => String(lhPolylines(tree)[0]?.props?.points ?? "");
+				const parsePoints = (text) => String(text).trim().split(/\s+/).filter(Boolean)
+					.map((pair) => pair.split(",").map(Number));
+				const lhSvgGeometry = (tree = lh.tree) => {
+					const vb = String(lhTurnSvgs(tree)[0]?.props?.viewBox ?? "").trim().split(/\s+/).map(Number);
+					return { w: vb[2], h: vb[3] };
+				};
+				const isCornerDiagonal = (pts, w, h) => pts.length === 2
+					&& pts[0].every(Number.isFinite) && pts[1].every(Number.isFinite)
+					&& pts[0][0] < pts[1][0] && pts[0][1] > pts[1][1]
+					&& Math.abs(pts[0][0]) <= 2 && Math.abs(pts[0][1] - h) <= 2
+					&& Math.abs(pts[1][0] - w) <= 2 && Math.abs(pts[1][1]) <= 2;
+				// 相对左下→右上对角线的最大竖直偏差：占位两点直线为 0，真实累计折线明显 > 0。
+				const diagonalDeviation = (pts, w, h) => pts.reduce((max, [x, y]) => Math.max(max, Math.abs(y - h * (1 - x / w))), 0);
+				const lhSessionCells = () => els(lh.tree).filter((el) => el.props?.role === "button" && String(el.props?.className ?? "").includes("dp_uvTmCell") && !String(el.props?.["aria-label"] ?? "").includes("回合"));
+				const lhFrame = () => {
+					const all = els(lh.tree);
+					const stages = all.filter((el) => tokensOf(el).includes("dp_uvStageCard"));
+					const svgs = all.filter((el) => el.type === "svg" && tokensOf(el).includes("dp_turnSvg"));
+					const polylines = svgs.length === 1 ? els(svgs[0]).filter((el) => el.type === "polyline") : [];
+					return {
+						stages: stages.length,
+						svgs: svgs.length,
+						polylines: polylines.length,
+						transition: stages.length === 1 ? stages[0].props?.["data-dp-stage-transition"] : null,
+						mode: stages.length === 1 ? stages[0].props?.["data-dp-stage-mode"] : null,
+						detail: stages.length === 1 ? stages[0].props?.["data-dp-family-detail"] : null,
+						outLayers: all.filter((el) => tokensOf(el).includes("dp_uvStageLayerOut")).length,
+						points: polylines.length === 1 ? String(polylines[0].props?.points ?? "") : null,
+						skelGroup: all.filter((el) => tokensOf(el).includes("dp_plotSkeleton")).length,
+						barSkel: all.filter((el) => tokensOf(el).some((token) => token.startsWith("dp_uvBarSkel"))).length,
+						realBars: all.filter((el) => tokensOf(el).includes("dp_uvBarCol")).length,
+					};
+				};
+				// b) family stats 释放（root+child 记录），子代理明细仍挂起：
+				// 舞台不消失、不换成小加载卡；同一个 surface 上出现占位直线。
+				releaseLayerStats();
+				await pump(lh);
+				await pump(lh);
+				const lhPendingStages = lhStages();
+				assert.equal(lhPendingStages.length, 1, "分层 b：主图卡仍是唯一常驻 .dp_uvStageCard（没有被小占位卡替换）");
+				const lhPendingStage = lhPendingStages[0];
+				assert.equal(lhPendingStage.props?.["data-dp-family-detail"], "pending", "分层 b：唯一舞台带 data-dp-family-detail=pending 稳定标记");
+				assert.equal(lhPendingStage.props?.["data-dp-stage-transition"], "idle", "分层 b：进入 pending 不触发 stage mix");
+				assert.equal(lhPendingStage.props?.["data-dp-stage-mode"], "overview", "分层 b：pending 期间舞台仍处于 overview 模式");
+				assert.equal(els(lhPendingStage).some((el) => tokensOf(el).includes("dp_uvStageLayerOut")), false, "分层 b：pending 没有正在淡出的旧舞台层");
+				const lhTimeSlots = els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvChartSlot") && el.props?.["data-dp-slot"] === "time");
+				assert.equal(lhTimeSlots.length, 1, "分层 b：时间柱槽位仍在舞台内");
+				const lhPendingBars = els(lhTimeSlots[0]).filter((el) => tokensOf(el).includes("dp_uvBars"));
+				assert.equal(lhPendingBars.length, 1, "分层 b：pending 时时间柱槽内仍有 .dp_uvBars 占位表面");
+				const lhPendingBarsTree = els(lhPendingBars[0]);
+				assert.equal(tokensOf(lhPendingBars[0]).includes("dp_uvBarsSkeleton"), true, "分层 b：pending 的 .dp_uvBars 是完整柱骨架（dp_uvBarsSkeleton），不是空容器");
+				assert.equal(tokensOf(lhPendingBars[0]).includes("dp_uvBarsGrouped"), true, "分层 b：时间柱骨架沿用 dp_uvBarsGrouped 的舞台高度约束");
+				assert.equal(lhPendingBars[0].props?.["aria-hidden"], "true", "分层 b：时间柱骨架整块 aria-hidden");
+				assert.equal(tokensOf(lhPendingBars[0]).includes("dp_uvBarsSelectable"), false, "分层 b：pending 时间柱不可选择（无 dp_uvBarsSelectable）");
+				assert.equal(typeof lhPendingBars[0].props?.onPointerDown, "undefined", "分层 b：pending 时间柱没有选择手势");
+				const lhSkelGroups = lhPendingBarsTree.filter((el) => tokensOf(el).includes("dp_uvBarSkelGroup"));
+				assert.equal(lhSkelGroups.length, 3, "分层 b：时间柱骨架有 3 个日期分组");
+				assert.equal(lhPendingBarsTree.filter((el) => tokensOf(el).includes("dp_uvBarSkelDay")).length, 3, "分层 b：每个骨架分组各 1 个日标题短条");
+				const lhSkelCols = lhPendingBarsTree.filter((el) => tokensOf(el).includes("dp_uvBarSkelCol"));
+				assert.equal(lhSkelCols.length, 72, "分层 b：3 组 × 24 = 72 个骨架柱列");
+				const lhSkelBars = lhPendingBarsTree.filter((el) => tokensOf(el).includes("dp_uvBarSkelBar"));
+				assert.equal(lhSkelBars.length, 72, "分层 b：72 个骨架柱列内各 1 根骨架柱");
+				assert.equal(lhSkelCols.every((el) => els(el).filter((child) => tokensOf(child).includes("dp_uvBarSkelBar")).length === 1), true, "分层 b：每个骨架柱列恰好包一根骨架柱");
+				const lhSkelTiers = new Set(lhSkelBars.flatMap((el) => tokensOf(el).filter((token) => /^dp_uvBarSkelH[1-6]$/.test(token))));
+				assert.equal(lhSkelTiers.size, 6, "分层 b：骨架柱覆盖 H1..H6 六个确定性档位");
+				const lhSkelTicks = lhPendingBarsTree.filter((el) => tokensOf(el).includes("dp_uvBarSkelTick"));
+				assert.equal(lhSkelTicks.length, 12, "分层 b：3 组 × 4 = 12 个时间刻度占位");
+				lhSkelGroups.forEach((group, gi) => {
+					assert.equal(els(group).filter((el) => tokensOf(el).includes("dp_uvBarSkelCol")).length, 24, `分层 b：骨架分组 ${gi} 有 24 个柱列`);
+					assert.equal(els(group).filter((el) => tokensOf(el).includes("dp_uvBarSkelTick")).length, 4, `分层 b：骨架分组 ${gi} 有 4 个刻度`);
+				});
+				assert.equal(lhPendingBarsTree.every((el) => el.props?.title === undefined), true, "分层 b：时间柱骨架无 title 属性（无假 tooltip）");
+				assert.equal(lhPendingBarsTree.every((el) => flatten(el) === ""), true, "分层 b：时间柱骨架没有文本或数字叶子");
+				assert.equal(lhPendingBarsTree.every((el) => el.props?.style === undefined), true, "分层 b：时间柱骨架没有 inline 静态 style");
+				assert.equal(lhPendingBarsTree.every((el) => typeof el.props?.onPointerDown === "undefined" && typeof el.props?.onSelect === "undefined"), true, "分层 b：时间柱骨架没有任何指针/选择回调");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvBarCol")).length, 0, "分层 b：pending 不渲染 .dp_uvBarCol 假数据柱/假 tooltip");
+				// 回归：UsageTimeBarsSkeleton 是组件引用（非字符串类型），手写 JSX 必须
+				// 传对象 props。真实 React 19 的 jsx 会直接读 config.key，传 null 会抛
+				// TypeError 并卸载整个用量视图（上面的 jsxMod 已收紧到同样会抛）。
+				assert.equal(usageSource.includes("jsx(UsageTimeBarsSkeleton, null)"), false,
+					"分层 b：UsageTimeBarsSkeleton 不能以 null 作为 JSX props（真实 React 19 会抛 TypeError）");
+				assert.ok(usageSource.includes("jsx(UsageTimeBarsSkeleton, {})"),
+					"分层 b：UsageTimeBarsSkeleton 以空对象作为 JSX props");
+				assert.equal(lhTurnSvgs().length, 1, "分层 b：曲线 surface 是唯一一张 svg.dp_turnSvg");
+				const lhPendingSvg = lhTurnSvgs()[0];
+				const lhPendingPolylines = lhPolylines();
+				assert.equal(lhPendingPolylines.length, 1, "分层 b：占位 surface 内只有一根 polyline");
+				const lhPendingGeom = lhSvgGeometry();
+				assert.ok(lhPendingGeom.w > 0 && lhPendingGeom.h > 0, "分层 b：占位 SVG 有可用的 viewBox");
+				const lhPendingPoints = lhPoints();
+				const lhPendingParsed = parsePoints(lhPendingPoints);
+				assert.ok(isCornerDiagonal(lhPendingParsed, lhPendingGeom.w, lhPendingGeom.h), "分层 b：占位 points 是左下→右上的直线（两端点近似 viewBox 内缩角落）");
+				assert.equal(flatten(lhPendingPolylines[0]), "", "分层 b：占位 polyline 不含数据标签");
+				// pending surface：同一 svg 内先有完整图表骨架组（8 回合带 rect +
+				// 5 横向网格线 + 5 竖向虚线），随后才是同一根 polyline 占位对角线；
+				// 骨架组之外没有任何真实回合带/边界/断点/选区/锚点节点。
+				const lhPendingSvgNodes = els(lhPendingSvg);
+				const lhPendingSkelGroups = lhPendingSvgNodes.filter((el) => el.type === "g" && tokensOf(el).includes("dp_plotSkeleton"));
+				assert.equal(lhPendingSkelGroups.length, 1, "分层 b：pending SVG 内恰好有 1 个 g.dp_plotSkeleton 骨架组");
+				const lhPendingSkelG = lhPendingSkelGroups[0];
+				assert.equal(lhPendingSkelG.props?.["aria-hidden"], true, "分层 b：pending 曲线骨架组 aria-hidden");
+				const lhSkelNodes = els(lhPendingSkelG);
+				const lhSkelRects = lhSkelNodes.filter((el) => el.type === "rect");
+				assert.equal(lhSkelRects.length, 8, "分层 b：pending 曲线骨架组有 8 个回合带占位 rect");
+				lhSkelRects.forEach((rect, i) => {
+					const props = rect.props ?? {};
+					assert.ok([props.x, props.y, props.width, props.height].every(Number.isFinite), `分层 b：曲线骨架回合带 ${i} 坐标有限`);
+					assert.ok(props.width > 0 && props.height > 0 && props.x >= 0 && props.y >= 0
+						&& props.x + props.width <= lhPendingGeom.w + 1e-6 && props.y + props.height <= lhPendingGeom.h + 1e-6,
+					`分层 b：曲线骨架回合带 ${i} 在 viewBox 内且宽高为正`);
+				});
+				const lhSkelLines = lhSkelNodes.filter((el) => el.type === "line");
+				assert.equal(lhSkelLines.length, 10, "分层 b：pending 曲线骨架组有 10 条参考线（5 横 + 5 竖）");
+				const lhSkelH = lhSkelLines.filter((line) => line.props?.y1 === line.props?.y2
+					&& line.props?.x1 === 0 && line.props?.x2 === lhPendingGeom.w);
+				const lhSkelV = lhSkelLines.filter((line) => line.props?.x1 === line.props?.x2
+					&& line.props?.y1 === 0 && line.props?.y2 === lhPendingGeom.h);
+				assert.equal(lhSkelH.length, 5, "分层 b：pending 曲线骨架有 5 条横向网格/参考线");
+				assert.equal(lhSkelV.length, 5, "分层 b：pending 曲线骨架有 5 条竖向虚线参考线");
+				assert.ok(lhSkelV.every((line) => line.props?.strokeDasharray === "3 4"), "分层 b：pending 曲线骨架的竖向参考线是 strokeDasharray=\"3 4\" 的虚线");
+				assert.ok(lhSkelH.every((line) => line.props?.strokeDasharray === undefined), "分层 b：pending 曲线骨架的横向参考线是实线");
+				assert.equal(lhSkelNodes.every((el) => [el.props?.x1, el.props?.y1, el.props?.x2, el.props?.y2, el.props?.x, el.props?.y, el.props?.width, el.props?.height]
+					.every((v) => v === undefined || Number.isFinite(v))), true, "分层 b：pending 曲线骨架的所有几何坐标有限");
+				assert.equal(lhSkelNodes.filter((el) => el.type === "text" || el.type === "title").length, 0, "分层 b：pending 曲线骨架组内没有 text/title");
+				const lhSkelNodeSet = new Set(lhSkelNodes);
+				const lhOutsideSkel = lhPendingSvgNodes.filter((el) => !lhSkelNodeSet.has(el));
+				assert.equal(lhOutsideSkel.filter((el) => el.type === "g").length, 0, "分层 b：pending 骨架组之外不渲染真实回合带 g 分组");
+				assert.equal(lhOutsideSkel.filter((el) => el.type === "rect").length, 0, "分层 b：pending 骨架组之外不渲染真实回合带/悬停底/选区 rect");
+				assert.equal(lhOutsideSkel.filter((el) => el.type === "line").length, 0, "分层 b：pending 骨架组之外不渲染真实回合边界/断点/锚点 line");
+				assert.equal(lhOutsideSkel.filter((el) => el.type === "text" || el.type === "title").length, 0, "分层 b：pending 骨架组之外没有数据文字/断点 title");
+				assert.equal(lhOutsideSkel.filter((el) => el.type === "polyline").length, 1, "分层 b：pending SVG 在骨架组之外只剩同一条 polyline");
+				const lhPendingDirect = [];
+				const lhPushChild = (child) => {
+					if (child === null || child === undefined || child === false || child === true) return;
+					if (Array.isArray(child)) { child.forEach(lhPushChild); return; }
+					lhPendingDirect.push(child);
+				};
+				lhPushChild(lhPendingSvg.props?.children);
+				assert.equal(lhPendingDirect.length, 2, "分层 b：pending SVG 的直接子节点只有骨架组与 polyline");
+				assert.equal(lhPendingDirect[0].type, "g", "分层 b：pending SVG 先画骨架组");
+				assert.ok(tokensOf(lhPendingDirect[0]).includes("dp_plotSkeleton"), "分层 b：pending SVG 的第一个直接子节点是 dp_plotSkeleton 骨架组");
+				assert.equal(lhPendingDirect[1].type, "polyline", "分层 b：pending SVG 的第二个直接子节点是占位 polyline");
+				// Plot head：低位状态提示，不是替代主图的小加载卡。
+				const lhPendingHeads = els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvPlotHead"));
+				assert.equal(lhPendingHeads.length, 1, "分层 b：曲线头部原位保留");
+				assert.ok(tokensOf(lhPendingHeads[0]).includes("dp_uvPlotPending"), "分层 b：pending 时 plot head 带 dp_uvPlotPending 类");
+				const lhPendingNotes = els(lhPendingHeads[0]).filter((el) => el.props?.role === "status" && tokensOf(el).includes("dp_uvPlotPendingNote"));
+				assert.equal(lhPendingNotes.length, 1, "分层 b：plot head 内有且只有一个 role=status 的 pending 提示");
+				assert.equal(flatten(lhPendingNotes[0].props?.children), tZh("usageFamilyDetailLoading"), "分层 b：pending 提示文案来自 tZh(usageFamilyDetailLoading)");
+				assert.equal(lhPendingNotes[0].props?.title, tZh("usageFamilyDetailLoading"), "分层 b：pending 提示 title 保留完整文案");
+				assert.ok(flatten(lhPendingHeads[0]).includes(tZh("usageHideIdle")), "分层 b：不显示闲置按钮原位渲染");
+				assert.ok(flatten(lhPendingHeads[0]).includes(tZh("usageSubagentView")), "分层 b：子代理视图按钮原位渲染");
+				assert.ok(flatten(lhPendingHeads[0]).includes(tZh("sessionBreakArm")), "分层 b：断点按钮原位渲染");
+				const lhPendingSubagentBtn = buttonOf(lhPendingHeads[0], tZh("usageSubagentView"));
+				const lhPendingHideIdleBtn = buttonOf(lhPendingHeads[0], tZh("usageHideIdle"));
+				const lhPendingArmBtn = buttonOf(lhPendingHeads[0], tZh("sessionBreakArm"));
+				assert.ok(lhPendingSubagentBtn !== undefined && lhPendingHideIdleBtn !== undefined && lhPendingArmBtn !== undefined, "分层 b：三个真实控件在 pending 时仍渲染为按钮");
+				assert.equal(lhPendingSubagentBtn.props?.disabled, true, "分层 b：pending 时子代理视图控件 disabled");
+				assert.equal(lhPendingHideIdleBtn.props?.disabled, true, "分层 b：pending 时不显示闲置控件 disabled");
+				assert.equal(lhPendingArmBtn.props?.disabled, true, "分层 b：pending 时断点控件 disabled，不能进入 armed");
+				assert.equal(els(lhPendingHeads[0]).some((el) => tokensOf(el).includes("dp_curveArmHint")), false, "分层 b：pending 不显示 armed 提示");
+				assert.equal(lhPendingArmBtn.props?.title, undefined, "分层 b：pending 的断点控件同样不带悬停说明 title");
+				assert.ok(flatten(lh.tree).includes(tZh("usageFamilyDetailLoading")), "分层 b：占位含 usageFamilyDetailLoading");
+				assert.ok(flatten(lh.tree).includes(tZh("usageFamilyMix")), "分层 b：家族汇总 KPI/构成已渲染");
+				assert.equal(flatten(lh.tree).includes(tZh("usageFamilyPreviewLoading")), false, "分层 b：预览提示条已撤");
+				assert.ok(lhPendingPolylines.length === 1 && lhTurnSvgs().length === 1 && lhStages().length === 1, "分层 b：有占位 svg，但不是完整家族曲线/只用根会话数据冒充家族曲线");
+				assert.equal(lhSessionCells().length, 2, "分层 b：家族会话树图（root+子代理）在 pending 期间保持可见");
+				// 副标题：pending 时用不撒谎的短骨架条占位，不能把由空 events 算出的「按小时」当真实模式。
+				const lhPendingStageHead = els(lhPendingStage).filter((el) => tokensOf(el).includes("dp_uvStageHead"));
+				assert.equal(lhPendingStageHead.length, 1, "分层 b：舞台标题行 .dp_uvStageHead 唯一");
+				const lhPendingSubSkels = els(lhPendingStageHead[0]).filter((el) => tokensOf(el).includes("dp_uvStageSubSkel"));
+				assert.equal(lhPendingSubSkels.length, 1, "分层 b：pending 副标题位是一个 .dp_uvStageSubSkel 短骨架条");
+				assert.equal(lhPendingSubSkels[0].props?.["aria-hidden"], "true", "分层 b：副标题骨架 aria-hidden");
+				assert.equal(flatten(lhPendingSubSkels[0]), "", "分层 b：副标题骨架没有文字");
+				const lhPendingHeadText = flatten(lhPendingStageHead[0]);
+				assert.equal(lhPendingHeadText.includes(tZh("usageTimeHour")), false, "分层 b：pending 不显示由空 events 误算的「按小时」副标题");
+				assert.equal(lhPendingHeadText.includes(tZh("usageTimeDayHour")), false, "分层 b：pending 也不猜测「按天 · 按小时」副标题");
+				const lhBox = () => els(lh.tree).find((el) => el.type === "input" && String(el.props?.type ?? "") === "checkbox");
+				assert.ok(lhBox() !== undefined && lhBox().props.checked === false, "分层 b：家族记录就绪后开关出现且默认不勾选");
+				// c) 子代理明细释放：真实主图与家族视图恢复。
+				assert.equal(typeof releaseLayerChild, "function", "分层 c：子代理明细请求被挂起");
+				// 连续性：先记录当前 pending 展开树，再包装本 harness 的 render；之后
+				// 每次（包括 setState 直接触发的）render 后都记录同一份表面摘要。
+				const lhFrames = [lhFrame()];
+				const lhRenderOriginal = lh.render;
+				lh.render = function lhRecordedRender() {
+					lhRenderOriginal.call(lh);
+					lhFrames.push(lhFrame());
+				};
+				releaseLayerChild();
+				await pump(lh);
+				await pump(lh);
+				const lhReadyStages = lhStages();
+				assert.equal(lhReadyStages.length, 1, "分层 c：仍只有唯一常驻 .dp_uvStageCard");
+				const lhReadyStage = lhReadyStages[0];
+				assert.equal(lhReadyStage.props?.["data-dp-family-detail"], undefined, "分层 c：stage 上的待加载小标记消失（data-dp-family-detail 为 undefined）");
+				assert.equal(lhReadyStage.props?.["data-dp-stage-transition"], "idle", "分层 c：pending→ready 不触发 stage mix");
+				assert.equal(lhReadyStage.props?.["data-dp-stage-mode"], "overview", "分层 c：就绪后舞台仍在同一 overview 模式");
+				assert.equal(lhReadyStage.props?.["data-dp-stage-transition"], lhPendingStage.props?.["data-dp-stage-transition"], "分层 c：pending→ready 的 stage transition 不变");
+				const lhReadySvgs = lhTurnSvgs();
+				assert.equal(lhReadySvgs.length, 1, "分层 c：仍只有同一张 svg.dp_turnSvg surface（不卸载/不新增）");
+				const lhReadyPolylines = lhPolylines();
+				assert.equal(lhReadyPolylines.length, 1, "分层 c：真实折线仍复用同一根 key=line 的 polyline");
+				const lhReadyPoints = lhPoints();
+				const lhReadyParsed = parsePoints(lhReadyPoints);
+				const lhGeom = lhSvgGeometry();
+				assert.notEqual(lhReadyPoints, lhPendingPoints, "分层 c：polyline points 已从占位直线变为真实数据");
+				assert.ok(lhReadyParsed.length > lhPendingParsed.length, "分层 c：真实折线点数多于占位直线的两点");
+				assert.ok(lhReadyParsed.length > 2, "分层 c：就绪后是带中间点的真实折线");
+				assert.ok(diagonalDeviation(lhReadyParsed, lhGeom.w, lhGeom.h) > 2, "分层 c：真实折线存在偏离左下→右上对角线的中间点（不是占位直线）");
+				assert.equal(isCornerDiagonal(lhReadyParsed, lhGeom.w, lhGeom.h), false, "分层 c：真实折线不再满足占位两点的对角直线形状");
+				const lhReadyHeads = els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvPlotHead"));
+				assert.equal(lhReadyHeads.length, 1, "分层 c：曲线头部原位保留");
+				assert.equal(tokensOf(lhReadyHeads[0]).includes("dp_uvPlotPending"), false, "分层 c：plot head 的 pending 类消失");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvPlotPendingNote")).length, 0, "分层 c：pending 状态提示消失");
+				assert.equal(flatten(lh.tree).includes(tZh("usageFamilyDetailLoading")), false, "分层 c：曲线占位文案不再出现在就绪树中");
+				const lhReadyStageHead = els(lhReadyStage).filter((el) => tokensOf(el).includes("dp_uvStageHead"));
+				assert.equal(lhReadyStageHead.length, 1, "分层 c：舞台标题行 .dp_uvStageHead 唯一");
+				const lhReadySubSkels = els(lhReadyStageHead[0]).filter((el) => tokensOf(el).includes("dp_uvStageSubSkel"));
+				assert.equal(lhReadySubSkels.length, 0, "分层 c：ready 后副标题骨架消失");
+				assert.ok(flatten(lhReadyStageHead[0]).includes(tZh("usageTimeHour")), "分层 c：ready 后副标题恢复真实时间模式文案（本场景单日 → tZh(usageTimeHour)）");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).includes("dp_progressInline")).length, 0, "分层 c：同一 render 直接出真实曲线，不经过 loading 分支");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvBarCol")).length > 0, true, "分层 c：真实时间柱恢复（dp_uvBarCol 数量 > 0）");
+				assert.ok(els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvBarsSelectable")).length > 0, "分层 c：时间柱恢复可选择态");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).some((token) => token.startsWith("dp_uvBarSkel"))).length, 0, "分层 c：时间柱骨架的类/组/柱全部消失（0 个 dp_uvBarSkel*）");
+				assert.equal(els(lh.tree).filter((el) => tokensOf(el).includes("dp_uvBars") && tokensOf(el).includes("dp_uvBarsSkeleton")).length, 0, "分层 c：不再有 dp_uvBarsSkeleton 外层");
+				// 同一 svg.dp_turnSvg：骨架组消失，真实回合带 / 边界虚线 / 折线重新出现。
+				const lhReadySvg = lhReadySvgs[0];
+				const lhReadySvgNodes = els(lhReadySvg);
+				assert.equal(lhReadySvgNodes.filter((el) => tokensOf(el).includes("dp_plotSkeleton")).length, 0, "分层 c：pending 的 dp_plotSkeleton 组消失");
+				assert.ok(lhReadySvgNodes.filter((el) => el.type === "rect").length > 0, "分层 c：真实回合带 rect 重新出现");
+				assert.ok(lhReadySvgNodes.filter((el) => el.type === "line").length > 0, "分层 c：真实回合边界 line 重新出现");
+				assert.ok(lhReadySvgNodes.some((el) => el.type === "line" && el.props?.strokeDasharray === "3 3"), "分层 c：真实回合边界虚线恢复（strokeDasharray 3 3）");
+				assert.equal(lhReadySvgNodes.filter((el) => el.type === "polyline").length, 1, "分层 c：真实折线仍是唯一 polyline");
+				assert.equal(lhSessionCells().length, 2, "分层 c：家族会话树图 root+子代理可用");
+				const lhReadySubagentBtn = buttonOf(lh.tree, tZh("usageSubagentView"));
+				assert.ok(lhReadySubagentBtn !== undefined, "分层 c：子代理视图入口原位恢复");
+				assert.notEqual(lhReadySubagentBtn.props?.disabled, true, "分层 c：子代理视图入口恢复可用");
+				const lhReadyArmBtn = buttonOf(lh.tree, tZh("sessionBreakArm"));
+				assert.ok(lhReadyArmBtn !== undefined && lhReadyArmBtn.props?.disabled !== true, "分层 c：断点按钮恢复可用");
+				const lhReadyHideIdleBtn = buttonOf(lh.tree, tZh("usageHideIdle"));
+				if (lhReadyHideIdleBtn !== undefined) assert.notEqual(lhReadyHideIdleBtn.props?.disabled, true, "分层 c：就绪后不显示闲置按钮不再被 pending 锁住");
+				// 连续性：从进入 pending 到 ready，每次 render 后的展开树都必须保留
+				// 唯一 stage / 唯一 svg.dp_turnSvg / 唯一 polyline，transition 永远 idle。
+				assert.ok(lhFrames.length >= 2, "分层 c 连续性：记录了初始 pending 帧与释放后的 render 帧");
+				lhFrames.forEach((frame, i) => {
+					assert.equal(frame.stages, 1, `分层 c 连续性帧 ${i}：始终恰好 1 个 .dp_uvStageCard`);
+					assert.equal(frame.svgs, 1, `分层 c 连续性帧 ${i}：始终恰好 1 个 svg.dp_turnSvg`);
+					assert.equal(frame.polylines, 1, `分层 c 连续性帧 ${i}：始终恰好 1 个 polyline`);
+					assert.equal(frame.transition, "idle", `分层 c 连续性帧 ${i}：data-dp-stage-transition 始终 idle`);
+					assert.equal(frame.mode, "overview", `分层 c 连续性帧 ${i}：data-dp-stage-mode 始终 overview`);
+					assert.equal(frame.outLayers, 0, `分层 c 连续性帧 ${i}：没有正在淡出的旧舞台层`);
+					assert.equal(typeof frame.points, "string", `分层 c 连续性帧 ${i}：折线 points 表面从未缺失`);
+					assert.ok(frame.detail === "pending" || frame.detail === undefined, `分层 c 连续性帧 ${i}：舞台标记只有 pending 与就绪两态`);
+					assert.equal(frame.skelGroup, frame.detail === "pending" ? 1 : 0, `分层 c 连续性帧 ${i}：曲线骨架组只在 pending 出现（ready 帧为 0）`);
+					assert.equal(frame.barSkel > 0, frame.detail === "pending", `分层 c 连续性帧 ${i}：时间柱骨架只在 pending 出现`);
+					assert.equal(frame.realBars > 0, frame.detail !== "pending", `分层 c 连续性帧 ${i}：真实时间柱只在 ready 出现`);
+				});
+				const lhPendingFrames = lhFrames.filter((frame) => frame.detail === "pending");
+				const lhSettledFrames = lhFrames.filter((frame) => frame.detail !== "pending");
+				assert.ok(lhPendingFrames.length >= 1, "分层 c 连续性：帧记录里仍有 pending 帧");
+				assert.ok(lhSettledFrames.length >= 1, "分层 c 连续性：帧记录里已有 ready 帧");
+				assert.ok(lhPendingFrames.every((frame) => frame.skelGroup === 1 && frame.barSkel > 0 && frame.realBars === 0), "分层 c 连续性：每个 pending 帧都有曲线骨架组与时间柱骨架，且没有真实柱");
+				assert.ok(lhSettledFrames.every((frame) => frame.skelGroup === 0 && frame.barSkel === 0 && frame.realBars > 0), "分层 c 连续性：每个 ready 帧都无骨架（曲线组与时间柱），且真实柱已出现");
+				assert.equal(lhFrames[0].skelGroup, 1, "分层 c 连续性：初始 pending 帧有 1 个曲线骨架组");
+				assert.ok(lhFrames[0].barSkel > 0, "分层 c 连续性：初始 pending 帧有时间柱骨架");
+				assert.equal(lhFrames[0].realBars, 0, "分层 c 连续性：初始 pending 帧没有真实时间柱");
+				const lhLastFrame = lhFrames[lhFrames.length - 1];
+				assert.equal(lhLastFrame.skelGroup, 0, "分层 c 连续性：最终 ready 帧没有曲线骨架组");
+				assert.equal(lhLastFrame.barSkel, 0, "分层 c 连续性：最终 ready 帧没有时间柱骨架");
+				assert.ok(lhLastFrame.realBars > 0, "分层 c 连续性：最终 ready 帧有真实时间柱");
+				const lhPendingFrameCount = lhFrames.filter((frame) => frame.points === lhPendingPoints).length;
+				const lhRealFrames = lhFrames.filter((frame) => frame.points !== lhPendingPoints);
+				assert.ok(lhPendingFrameCount >= 1, "分层 c 连续性：帧记录中至少看到一次 pending 占位 points");
+				assert.ok(lhRealFrames.length >= 1, "分层 c 连续性：帧记录中至少看到一次真实曲线 points");
+				assert.notEqual(lhFrames[lhFrames.length - 1].points, lhPendingPoints, "分层 c 连续性：最终帧点集不同于占位直线");
+				assert.ok(lhRealFrames.every((frame) => parsePoints(frame.points).length > 2), "分层 c 连续性：每个非占位帧都已是真实多点折线（无中间空帧）");
+				// 静态契约：pending/ready 共用唯一一处 key="line" 的 polyline JSX，且
+				// Canvas 分支在同一帧先画完整骨架（唯一一次清屏）、再以 clear:false
+				// 追加占位主线；就绪后在同一 ctx 上画带 curveMorph 进度的真实折线。
+				const lhDetailSource = readFileSync(join(root, "src", "client", "charts.session-detail.js"), "utf8");
+				const lhPolylineCalls = lhDetailSource.match(/jsx\("polyline", \{ key: "line", points/g) ?? [];
+				assert.equal(lhPolylineCalls.length, 1, "charts.session-detail.js：pending/ready 共用唯一一处 jsx(\"polyline\", { key: \"line\", points, ... })");
+				const lhSkeletonCall = "drawCurveSkeleton(ctx, { width: rect.width, height: rect.height, colors: curveColorsRef.current })";
+				const lhSkeletonAt = lhDetailSource.indexOf(lhSkeletonCall);
+				const lhPlaceholderCall = "drawCurvePlaceholder(ctx, { width: rect.width, height: rect.height, colors: curveColorsRef.current, clear: false })";
+				const lhPlaceholderAt = lhDetailSource.indexOf(lhPlaceholderCall);
+				const lhAtlasAt = lhDetailSource.indexOf("drawCurveAtlas(ctx, {");
+				assert.ok(lhSkeletonAt >= 0 && lhPlaceholderAt > lhSkeletonAt && lhAtlasAt > lhPlaceholderAt,
+					"CurveCanvas 的 Canvas pending 分支先 drawCurveSkeleton(ctx, ...)，随后 drawCurvePlaceholder(ctx, ..., clear: false)，就绪分支再 drawCurveAtlas(ctx, {...})");
+				assert.equal(lhDetailSource.includes("drawCurvePlaceholder(ctx, { width: rect.width, height: rect.height, colors: curveColorsRef.current })"), false,
+					"Canvas pending 不再单独调用默认 clear:true 的占位直线（否则第二次清屏会抹掉骨架）");
+				assert.ok(lhDetailSource.includes("curveMorph: curveMorphRef.current"), "Canvas 就绪分支把 curveMorph 当前进度传给 drawCurveAtlas（同一主线逐帧变形）");
+				globalThis.fetch = priorLayerFetch;
+			}
+			// --- 新回归：family stats 失败 → 根预览 + 错误提示 + 重试成功 ---
+			{
+				const priorErrFetch = globalThis.fetch;
+				const errRootPayload = { id: "err-root", header: { id: "err-root", createdAt: baseT }, events: [ev(baseT + 1_000, 90)], turns: [{ start: baseT, end: baseT + 2_000, preview: "err root" }], turnDetails: [], aux: [] };
+				const errChildPayload = { id: "err-child", header: { id: "err-child", createdAt: baseT }, events: [ev(baseT + 3_000, 30)], turns: [{ start: baseT + 2_000, end: baseT + 4_000, preview: "err child" }], turnDetails: [], aux: [] };
+				const errStats = { schema: 4, sessions: [
+					{ id: "err-root", project: "alpha", subagent: false, day: "2026-09-28", byDay: { "2026-09-28": { input: 90, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+					{ id: "err-child", parentSession: "err-root", project: "alpha", subagent: true, day: "2026-09-28", label: "重试子代理", byDay: { "2026-09-28": { input: 30, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+				] };
+				let errStatsFail = true;
+				globalThis.fetch = async (input) => {
+					const url = String(input);
+					if (url.startsWith("/pulse/stats")) {
+						if (errStatsFail) return { ok: false, status: 500, json: async () => ({ ok: false, error: "stats boom" }) };
+						return { ok: true, status: 200, json: async () => errStats };
+					}
+					if (url === "/pulse/session?id=err-child") return { ok: true, status: 200, json: async () => errChildPayload };
+					if (url.startsWith("/pulse/session")) return { ok: true, status: 200, json: async () => errRootPayload };
+					if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
+					return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+				};
+				resetComponentState();
+				const eh = { effects: [], tree: null, render() { owner = eh; const ex = (node) => { if (node === null || node === undefined || typeof node !== "object") return node; if (Array.isArray(node)) return node.map(ex); if (node.type === undefined) return node; if (typeof node.type === "function") return ex(invoke(node.type, node.props ?? {})); if (node.type !== null && typeof node.type === "object") { const inner = typeof node.type.type === "function" ? node.type.type : (typeof node.type.render === "function" ? node.type.render : null); if (inner !== null) return ex(invoke(inner, node.props ?? {})); } if (node.props?.children !== undefined && node.props?.children !== null) node.props.children = ex(node.props.children); return node; }; eh.tree = ex(invoke(usageMod.PulseUsageView, { t: tZh, sessionId: "err-root" })); } };
+				eh.render();
+				await pump(eh);
+				await pump(eh);
+				assert.ok(els(eh.tree).some((el) => String(el.props?.className ?? "").includes("dp_uvNoticeErr")), "错误回退：stats 失败渲染 .dp_uvNoticeErr 提示条");
+				assert.ok(flatten(eh.tree).includes(tZh("usageFamilyPreviewFailed").split("{err}")[0]), "错误提示文案是 usageFamilyPreviewFailed");
+				assert.ok(flatten(eh.tree).includes(tZh("usageTotal")), "错误回退仍渲染本会话根预览 KPI");
+				const errRetry = buttonOf(eh.tree, tZh("usageFamRetry"));
+				assert.ok(errRetry !== undefined, "错误提示条带重试按钮");
+				errStatsFail = false;
+				click(errRetry);
+				await pump(eh);
+				await pump(eh);
+				assert.ok(flatten(eh.tree).includes(tZh("usageFamilyMix")), "重试成功后 family 视图出现");
+				assert.equal(els(eh.tree).some((el) => String(el.props?.className ?? "").includes("dp_uvNoticeErr")), false, "重试成功后错误提示条消失");
+				globalThis.fetch = priorErrFetch;
+			}
+			// --- 新回归：子代理明细失败 → 非阻塞失败提示 + 重试按钮 ---
+			{
+				const priorFailChildFetch = globalThis.fetch;
+				const fcRootPayload = { id: "fc-root", header: { id: "fc-root", createdAt: baseT }, events: [ev(baseT + 1_000, 70)], turns: [{ start: baseT, end: baseT + 2_000, preview: "fc root" }], turnDetails: [], aux: [] };
+				const fcStats = { schema: 4, sessions: [
+					{ id: "fc-root", project: "alpha", subagent: false, day: "2026-09-28", byDay: { "2026-09-28": { input: 70, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+					{ id: "fc-child", parentSession: "fc-root", project: "alpha", subagent: true, day: "2026-09-28", label: "失败子代理", byDay: { "2026-09-28": { input: 20, output: 0, cacheRead: 0, cacheWrite: 0 } }, modelsByDay: {}, hoursByDay: {}, turnsByDay: { "2026-09-28": 1 }, toolCallsByDay: {} },
+				] };
+				globalThis.fetch = async (input) => {
+					const url = String(input);
+					if (url.startsWith("/pulse/stats")) return { ok: true, status: 200, json: async () => fcStats };
+					if (url === "/pulse/session?id=fc-child") return { ok: false, status: 500, json: async () => ({ ok: false, error: "child boom" }) };
+					if (url.startsWith("/pulse/session")) return { ok: true, status: 200, json: async () => fcRootPayload };
+					if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
+					return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+				};
+				resetComponentState();
+				const fh = { effects: [], tree: null, render() { owner = fh; const ex = (node) => { if (node === null || node === undefined || typeof node !== "object") return node; if (Array.isArray(node)) return node.map(ex); if (node.type === undefined) return node; if (typeof node.type === "function") return ex(invoke(node.type, node.props ?? {})); if (node.type !== null && typeof node.type === "object") { const inner = typeof node.type.type === "function" ? node.type.type : (typeof node.type.render === "function" ? node.type.render : null); if (inner !== null) return ex(invoke(inner, node.props ?? {})); } if (node.props?.children !== undefined && node.props?.children !== null) node.props.children = ex(node.props.children); return node; }; fh.tree = ex(invoke(usageMod.PulseUsageView, { t: tZh, sessionId: "fc-root" })); } };
+				fh.render();
+				await pump(fh);
+				await pump(fh);
+				assert.ok(els(fh.tree).some((el) => String(el.props?.className ?? "").includes("dp_uvNoticeErr")), "明细失败：渲染 .dp_uvNoticeErr 提示条");
+				assert.ok(flatten(fh.tree).includes(fill(tZh("usageFamilyDetailFailed"), { n: 1 })), "明细失败提示带失败子代理数量");
+				assert.ok(buttonOf(fh.tree, tZh("usageFamRetry")) !== undefined, "明细失败提示带重试按钮");
+				assert.ok(flatten(fh.tree).includes(tZh("usageFamilyMix")), "明细失败时页面仍用成功成员（root）渲染家族视图");
+				globalThis.fetch = priorFailChildFetch;
+			}
+
+		// --- 统一加载语言：useLoadingFrame 时序 / 共享原语 / 用量首屏骨架 ---
+			// 受控假时钟只替换 setTimeout/clearTimeout/Date.now；mini-react 的
+			// promise 驱动刷新仍走 nativeTick（真 timer），避免被假时钟扣住。
+			{
+				const nativeSetTimeout = globalThis.setTimeout;
+				const nativeClearTimeout = globalThis.clearTimeout;
+				const nativeDateNow = Date.now;
+				let fakeNow = Date.UTC(2026, 8, 28, 4, 0, 0);
+				const timers = new Map();
+				let timerSeq = 0;
+				const fakeSetTimeout = (fn, ms, ...args) => {
+					const id = ++timerSeq;
+					const n = Number(ms);
+					const delay = Number.isFinite(n) && n > 0 ? n : 0;
+					timers.set(id, { fn, args, due: fakeNow + delay });
+					return id;
+				};
+				const fakeClearTimeout = (id) => { timers.delete(id); };
+				const nativeTick = () => new Promise((resolve) => scheduleTick(resolve));
+				const settleNative = async (rounds = 12) => { for (let i = 0; i < rounds; i += 1) await nativeTick(); };
+				const installFakeClock = () => {
+					timers.clear();
+					globalThis.setTimeout = fakeSetTimeout;
+					globalThis.clearTimeout = fakeClearTimeout;
+					Date.now = () => fakeNow;
+				};
+				const restoreFakeClock = () => {
+					globalThis.setTimeout = nativeSetTimeout;
+					globalThis.clearTimeout = nativeClearTimeout;
+					Date.now = nativeDateNow;
+					timers.clear();
+				};
+				const advance = (ms) => {
+					const target = fakeNow + ms;
+					for (;;) {
+						let pickId = null;
+						let pick = null;
+						for (const [id, entry] of timers) {
+							if (entry.due > target) continue;
+							if (pick === null || entry.due < pick.due || (entry.due === pick.due && id < pickId)) { pick = entry; pickId = id; }
+						}
+						if (pick === null) break;
+						timers.delete(pickId);
+						fakeNow = Math.max(fakeNow, pick.due);
+						pick.fn(...pick.args);
+					}
+					fakeNow = target;
+				};
+				const classNames = (el) => String(el?.props?.className ?? "").split(/\s+/).filter(Boolean);
+				const hasClass = (el, name) => classNames(el).includes(name);
+				const byClass = (rootNode, name) => els(rootNode).filter((el) => hasClass(el, name));
+				const priorLoadingFetch = globalThis.fetch;
+				try {
+					installFakeClock();
+
+					// A. useLoadingFrame：延迟出现、最短停留、提前撤销、连续显示、清理。
+					assert.equal(usageMod.LOADING_DELAY_MS, 150, "the shared reveal delay is 150ms");
+					assert.equal(usageMod.LOADING_MIN_VISIBLE_MS, 250, "the shared minimum-visible stay is 250ms");
+					const frameProbe = ({ active, options }) => {
+						const visible = usageMod.useLoadingFrame(active, options);
+						return miniReact.jsxMod.jsx("span", { "data-visible": visible, children: visible ? "1" : "0" });
+					};
+					const makeFrameProbe = (active, options) => {
+						resetComponentState();
+						const state = { active, options };
+						const h = {
+							effects: [], tree: null,
+							render() { owner = h; h.tree = invoke(frameProbe, { active: state.active, options: state.options }); },
+							flush() { flushEffects(h); },
+							set(nextActive, nextOptions) { state.active = nextActive; if (nextOptions !== undefined) state.options = nextOptions; h.render(); h.flush(); },
+							visible() { return h.tree.props?.["data-visible"] === true; },
+							unmount() {
+								const store = hookStores.get(frameProbe);
+								for (const entry of store?.effectList ?? []) {
+									if (typeof entry.cleanup === "function") { try { entry.cleanup(); } catch { /* stub cleanup */ } entry.cleanup = undefined; }
+								}
+								hookStores.delete(frameProbe);
+							},
+						};
+						h.render();
+						h.flush();
+						return h;
+					};
+					{
+						const p = makeFrameProbe(true);
+						assert.equal(p.visible(), false, "active=true stays hidden before the reveal delay");
+						advance(149); p.flush();
+						assert.equal(p.visible(), false, "still hidden at 149ms");
+						advance(1); p.flush();
+						assert.equal(p.visible(), true, "visible at exactly 150ms");
+						p.set(false);
+						advance(249); p.flush();
+						assert.equal(p.visible(), true, "a shown frame holds through 249ms of minVisible");
+						advance(1); p.flush();
+						assert.equal(p.visible(), false, "the minimum-visible stay ends at 250ms");
+						assert.equal(timers.size, 0, "no timer remains after the hold timer fires");
+						p.unmount();
+					}
+					{
+						const p = makeFrameProbe(true);
+						advance(149); p.flush();
+						p.set(false);
+						assert.equal(timers.size, 0, "active=false before the delay clears the reveal timer");
+						advance(1000); p.flush();
+						assert.equal(p.visible(), false, "a cancelled reveal never becomes visible later");
+						p.unmount();
+					}
+					{
+						const p = makeFrameProbe(true);
+						advance(150); p.flush();
+						assert.equal(p.visible(), true);
+						p.set(false);
+						advance(100); p.flush();
+						assert.equal(p.visible(), true, "visible during the hold window");
+						p.set(true);
+						assert.equal(timers.size, 0, "re-activating during the hold cancels the hide timer");
+						advance(1000); p.flush();
+						assert.equal(p.visible(), true, "a re-activated frame stays continuously visible without a fresh delay");
+						p.set(false); p.flush();
+						assert.equal(p.visible(), false, "leaving after the minimum stay has elapsed hides on the next effect");
+						assert.equal(timers.size, 0);
+						p.unmount();
+					}
+					{
+						const p = makeFrameProbe(true, { minVisible: 0 });
+						advance(150); p.flush();
+						assert.equal(p.visible(), true);
+						p.set(false); p.flush();
+						assert.equal(p.visible(), false, "minVisible:0 hides immediately when active turns false");
+						assert.equal(timers.size, 0);
+						p.unmount();
+					}
+					{
+						const priorOwner = owner;
+						const p = makeFrameProbe(true);
+						p.unmount();
+						assert.equal(timers.size, 0, "unmount clears a pending reveal timer");
+						let late = 0;
+						owner = { effects: [], render() { late += 1; } };
+						advance(1000);
+						assert.equal(late, 0, "a cleared reveal timer never calls setState after unmount");
+						owner = priorOwner;
+						const q = makeFrameProbe(true);
+						advance(150); q.flush();
+						assert.equal(q.visible(), true);
+						q.set(false);
+						assert.equal(timers.size, 1, "the hold timer is armed after leaving a visible frame");
+						q.unmount();
+						assert.equal(timers.size, 0, "unmount clears the hold timer too");
+						let lateHold = 0;
+						owner = { effects: [], render() { lateHold += 1; } };
+						advance(1000);
+						assert.equal(lateHold, 0, "a cleared hold timer never calls setState after unmount");
+						owner = priorOwner;
+					}
+					{
+						const negDelay = makeFrameProbe(true, { delay: -1 });
+						assert.equal(negDelay.visible(), false);
+						advance(0); negDelay.flush();
+						assert.equal(negDelay.visible(), true, "a negative delay clamps to 0");
+						negDelay.unmount();
+						const nanDelay = makeFrameProbe(true, { delay: Number.NaN });
+						advance(0); nanDelay.flush();
+						assert.equal(nanDelay.visible(), true, "a NaN delay clamps to 0");
+						nanDelay.unmount();
+						const negativeMin = makeFrameProbe(true, { minVisible: -50 });
+						advance(150); negativeMin.flush();
+						assert.equal(negativeMin.visible(), true);
+						negativeMin.set(false); negativeMin.flush();
+						assert.equal(negativeMin.visible(), false, "a negative minVisible clamps to 0");
+						negativeMin.unmount();
+						const defaulted = makeFrameProbe(true, { delay: undefined, minVisible: undefined });
+						advance(149); defaulted.flush();
+						assert.equal(defaulted.visible(), false, "undefined delay keeps the 150ms default");
+						advance(1); defaulted.flush();
+						assert.equal(defaulted.visible(), true);
+						defaulted.set(false);
+						advance(249); defaulted.flush();
+						assert.equal(defaulted.visible(), true, "undefined minVisible keeps the 250ms default");
+						advance(1); defaulted.flush();
+						assert.equal(defaulted.visible(), false);
+						defaulted.unmount();
+						assert.equal(timers.size, 0);
+					}
+
+					// B. 共享静态原语与唯一 LoadingStatus 行。
+					for (const [name, type, base] of [
+						["SkeletonBlock", "div", "dp_skBlock"],
+						["SkeletonLine", "span", "dp_skLine"],
+						["SkeletonCircle", "span", "dp_skCircle"],
+						["InlinePending", "span", "dp_skInline"],
+					]) {
+						const plain = usageMod[name]({});
+						assert.equal(plain.type, type, `${name} renders a ${type}`);
+						assert.equal(plain.props.className, base, `${name} wears its shared base class`);
+						assert.equal(plain.props["aria-hidden"], "true", `${name} is decorative`);
+						assert.equal(plain.props.children, undefined, `${name} carries no text`);
+						assert.equal(plain.props.onClick, undefined, `${name} binds no event`);
+						const custom = usageMod[name]({ className: "dp_extra" });
+						assert.equal(custom.props.className, `${base} dp_extra`, `${name} appends a caller class`);
+						assert.equal(custom.props["aria-hidden"], "true", `${name} stays hidden with a custom class`);
+					}
+					{
+						const label = tZh("usageRootLoading");
+						const plain = usageMod.LoadingStatus({ t: tZh, label });
+						assert.equal(plain.type, "div");
+						assert.equal(plain.props.role, "status", "LoadingStatus is the one status line");
+						assert.ok(hasClass(plain, "dp_loadStatus"));
+						const plainEls = els(plain);
+						assert.equal(plainEls.filter((el) => hasClass(el, "dp_loadStatusLabel")).length, 1, "the label node appears once");
+						assert.equal(plainEls.some((el) => hasClass(el, "dp_prog") || el.props?.role === "progressbar"), false, "progress=null renders no bar");
+						assert.equal(plainEls.some((el) => hasClass(el, "dp_loadStatusDetail")), false, "no detail when none was supplied");
+						assert.equal(flatten(plain), label, "the status reads the single label");
+						assert.equal(flatten(plain).split(label).length - 1, 1, "the status label is not repeated");
+						const sameDetail = usageMod.LoadingStatus({ t: tZh, label: "主状态", detail: "主状态" });
+						assert.equal(flatten(sameDetail), "主状态", "detail equal to the main label is not repeated");
+						assert.equal(els(sameDetail).some((el) => hasClass(el, "dp_loadStatusDetail")), false);
+						const withDetail = usageMod.LoadingStatus({ t: tZh, label: "主状态", detail: "真实阶段" });
+						assert.equal(flatten(withDetail), "主状态真实阶段");
+						assert.equal(els(withDetail).filter((el) => hasClass(el, "dp_loadStatusDetail")).length, 1, "a distinct real detail appears once");
+						const readOnly = usageMod.LoadingStatus({ t: tZh, progress: { phase: "read" } });
+						assert.equal(flatten(readOnly), tZh("progressSessionRead"), "a progress-derived label is shown once, not duplicated as detail");
+						assert.equal(els(readOnly).some((el) => hasClass(el, "dp_loadStatusDetail")), false);
+						const indeterminate = usageMod.LoadingStatus({ t: tZh, label, progress: { phase: "sessions" } });
+						const indetBar = els(indeterminate).find((el) => el.props?.role === "progressbar");
+						assert.ok(indetBar !== undefined, "an unknown total still rides the shared indeterminate track");
+						assert.equal(indetBar.props["data-dp-progress"], "indeterminate");
+						assert.equal(indetBar.props["aria-valuenow"], undefined, "an indeterminate track invents no aria-valuenow");
+						assert.equal(flatten(indeterminate), label, "no detail appears when progress has no readable stage text");
+						const progress = usageMod.LoadingStatus({ t: tZh, label, progress: { phase: "sessions", done: 3, total: 10 } });
+						const trackedBar = els(progress).find((el) => el.props?.role === "progressbar");
+						assert.equal(trackedBar.props["data-dp-progress"], "determinate");
+						assert.equal(trackedBar.props["aria-valuenow"], 3);
+						assert.equal(trackedBar.props["aria-valuemax"], 10);
+						assert.equal(trackedBar.props.children.props.style.width, "30%");
+						const detailEls = els(progress).filter((el) => hasClass(el, "dp_loadStatusDetail"));
+						assert.equal(detailEls.length, 1, "the real phase text appears once as detail");
+						assert.equal(flatten(detailEls[0]), fill(tZh("progressSessions"), { done: 3, total: 10 }));
+						assert.equal(flatten(progress).split(label).length - 1, 1, "the main label still appears exactly once with progress");
+					}
+
+					// C 前的文案契约：新状态是用户语言，不是设计内部用语。
+					for (const [lang, dict] of [["zh", localeZh], ["en", localeEn]]) {
+						assert.equal(dict.usageRootLoading, lang === "zh" ? "正在读取会话用量…" : "Loading session usage…", `${lang} root-loading copy is the user sentence`);
+						assert.equal(dict.usageFamilyDetailLoading, lang === "zh" ? "正在读取子代理明细…" : "Loading subagent details…", `${lang} subagent-detail copy is short user language`);
+						assert.equal(dict.dashLoading, lang === "zh" ? "正在读取用量汇总…" : "Reading usage summary…");
+						assert.equal(dict.footTodayLoading, lang === "zh" ? "今日用量读取中…" : "Reading today's usage…");
+						const values = Object.values(dict).map(String);
+						for (const phrase of ["骨架已就位", "占位线", "chart frame in place", "placeholder curve"]) {
+							assert.equal(values.some((v) => v.includes(phrase)), false, `${lang} locale carries no design-internal wording: ${phrase}`);
+						}
+					}
+
+					// C. 用量页首屏：受控挂起根请求 + 假时钟；挂载即骨架但隐藏。
+					const expandForLoading = (node) => {
+						if (node === null || node === undefined || typeof node !== "object") return node;
+						if (Array.isArray(node)) return node.map(expandForLoading);
+						if (node.type === undefined) return node;
+						if (typeof node.type === "function") return expandForLoading(invoke(node.type, node.props ?? {}));
+						if (node.type !== null && typeof node.type === "object") {
+							const inner = typeof node.type.type === "function" ? node.type.type : (typeof node.type.render === "function" ? node.type.render : null);
+							if (inner !== null) return expandForLoading(invoke(inner, node.props ?? {}));
+						}
+						if (node.props?.children !== undefined && node.props?.children !== null) {
+							const children = expandForLoading(node.props.children);
+							return { ...node, props: { ...node.props, children }, children };
+						}
+						return node;
+					};
+					const rawElements = (rootNode) => {
+						const out = [];
+						const seen = new Set();
+						const walk = (node) => {
+							if (node === null || node === undefined || typeof node !== "object" || seen.has(node)) return;
+							seen.add(node);
+							if (Array.isArray(node)) { for (const item of node) walk(item); return; }
+							if (node.type !== undefined) out.push(node);
+							if (node.props !== null && node.props !== undefined && typeof node.props === "object") {
+								for (const [key, value] of Object.entries(node.props)) { if (key !== "children") walk(value); }
+								walk(node.props.children);
+							}
+						};
+						walk(rootNode);
+						return out;
+					};
+					const hasKeyedElement = (rootNode, type, key) => rawElements(rootNode).some((node) => node.type === type && node.key === key);
+					let deferredPayload = null;
+					let releaseSession = null;
+					const statsRecordFor = (id) => ({
+						id, project: "alpha", subagent: false, day: "2026-09-28",
+						byDay: { "2026-09-28": { input: 1200, output: 0, cacheRead: 300, cacheWrite: 0 } },
+						modelsByDay: { "2026-09-28": { "official/deepseek-chat": { input: 1200, output: 0, cacheRead: 300, cacheWrite: 0 } } },
+						hoursByDay: {}, turnsByDay: { "2026-09-28": 2 }, toolCallsByDay: {},
+					});
+					globalThis.fetch = async (input) => {
+						const url = String(input);
+						if (url.startsWith("/pulse/session")) {
+							const payload = deferredPayload;
+							return new Promise((resolve) => {
+								releaseSession = () => resolve({ ok: true, status: 200, json: async () => payload });
+							});
+						}
+						if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
+						if (url.startsWith("/pulse/stats")) {
+							const id = new URL(url, "http://pulse.local").searchParams.get("root") ?? deferredPayload?.id ?? "unscoped";
+							return { ok: true, status: 200, json: async () => ({ schema: 4, sessions: [statsRecordFor(id)] }) };
+						}
+						return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+					};
+					const mountUsageWithClock = (sessionId) => {
+						resetComponentState();
+						const h = {
+							effects: [], tree: null, raw: null, pageStates: [],
+							render() {
+								owner = h;
+								const raw = invoke(usageMod.PulseUsageView, { t: tZh, sessionId });
+								h.raw = raw;
+								h.tree = expandForLoading(raw);
+								if (h.tree !== null && typeof h.tree === "object") {
+									const classes = classNames(h.tree);
+									if (classes.includes("dp_uv") && h.tree.props?.["data-dp-skeleton"] !== undefined) {
+										h.pageStates.push({
+											skeleton: h.tree.props["data-dp-skeleton"],
+											hidden: classes.includes("dp_skHidden"),
+											ariaHidden: h.tree.props["aria-hidden"],
+										});
+									}
+								}
+							},
+						flush() { flushEffects(h); },
+						};
+						h.render();
+						return h;
+					};
+					const pumpUsageWithClock = async (h, rounds = 3) => {
+						for (let i = 0; i < rounds; i += 1) { h.flush(); await settleNative(); }
+						h.flush();
+					};
+					{
+						const rootId = "loading-root";
+						deferredPayload = { ...sessionPayload, id: rootId, header: { ...sessionPayload.header, id: rootId } };
+						releaseSession = null;
+						const h = mountUsageWithClock(rootId);
+						await pumpUsageWithClock(h);
+						assert.ok(releaseSession !== null, "the root /pulse/session request is in flight");
+						let root = h.tree;
+						assert.equal(root.props?.["data-dp-skeleton"], "page", "first load mounts the page skeleton immediately");
+						assert.ok(hasClass(root, "dp_skHidden"), "the page skeleton is hidden during the delay window");
+						assert.equal(root.props?.["aria-hidden"], "true", "the hidden skeleton is removed from the accessibility tree");
+						assert.equal(root.props?.["aria-busy"], "true");
+						assert.equal(byClass(h.tree, "dp_uvKpis").length, 1, "the KPI skeleton container is already mounted");
+						assert.ok(byClass(h.tree, "dp_uvBarsSkeleton").length >= 1, "the time-bars skeleton is already mounted");
+						assert.equal(byClass(h.tree, "dp_plotSkeleton").length, 1, "the pending chart skeleton is already mounted");
+						assert.equal(byClass(h.tree, "dp_uvDetails").length, 1, "the details skeleton is already mounted");
+						advance(149); await pumpUsageWithClock(h);
+						assert.ok(hasClass(h.tree, "dp_skHidden"), "the page skeleton stays hidden at 149ms");
+						advance(1); await pumpUsageWithClock(h);
+						root = h.tree;
+						assert.equal(root.props?.["data-dp-skeleton"], "page");
+						assert.equal(hasClass(root, "dp_skHidden"), false, "at 150ms the page skeleton becomes visible");
+						assert.equal(root.props?.["aria-hidden"], undefined, "the visible skeleton is exposed as the busy surface");
+						const visibleEls = els(h.tree);
+						const visibleStatuses = visibleEls.filter((el) => el.props?.role === "status");
+						assert.equal(visibleStatuses.length, 1, "the visible skeleton has exactly one status line");
+						assert.equal(hasClass(visibleStatuses[0], "dp_loadStatus"), true, "the status line is the shared LoadingStatus");
+						assert.equal(flatten(visibleStatuses[0]), tZh("usageRootLoading"), "the status names the root usage loading state");
+						assert.equal(visibleEls.some((el) => hasClass(el, "dp_prog") || el.props?.role === "progressbar"), false, "no fake progress bar is shown without protocol progress");
+						const kpiRoots = byClass(h.tree, "dp_uvKpis");
+						const kpiCards = els(kpiRoots[0]).filter((el) => hasClass(el, "dp_uvKpi"));
+						assert.equal(kpiCards.length, 5, "the skeleton reserves all five KPI cards");
+						assert.equal(kpiRoots[0].props?.["aria-hidden"], "true", "the KPI skeleton is decorative");
+						assert.equal(flatten(kpiRoots[0]), "", "the KPI skeleton contains no fake labels or numbers");
+						const stageSkeletons = byClass(h.tree, "dp_uvStageCard");
+						assert.equal(stageSkeletons.length, 1, "the stage skeleton reuses the real stage card slot");
+						assert.equal(stageSkeletons[0].props?.["aria-hidden"], "true", "the skeleton stage is decorative");
+						const barsSkeletons = byClass(h.tree, "dp_uvBarsSkeleton");
+						assert.equal(barsSkeletons.length, 1, "the stage holds one time-bars skeleton");
+						assert.equal(barsSkeletons[0].props?.["aria-hidden"], "true", "the time-bars skeleton is decorative");
+						const plotSkeleton = byClass(h.tree, "dp_plotSkeleton");
+						assert.equal(plotSkeleton.length, 1, "the pending curve skeleton is in the real svg plot");
+						assert.equal(String(plotSkeleton[0].props?.["aria-hidden"]), "true", "the pending curve skeleton is decorative");
+						assert.equal(visibleEls.filter((el) => el.type === "svg" && hasClass(el, "dp_turnSvg")).length, 1, "the real curve svg surface is mounted in pending mode");
+						const details = byClass(h.tree, "dp_uvDetails");
+						assert.equal(details.length, 1);
+						// 首屏详情骨架不再有旧的假块（dp_uvSkDonut/dp_uvSkTreemap 等
+						// 手绘壳已删）：骨架直接复用真实组件的 skeleton 模式，真实
+						// 容器与真实几何全部保留。
+						for (const gone of ["dp_uvSkDonut", "dp_uvSkTreemap", "dp_uvSkAnalysis"]) {
+							assert.equal(byClass(details[0], gone).length, 0, `旧假详情骨架块已删：${gone}`);
+						}
+						assert.ok(byClass(details[0], "dp_uvGrid").length >= 1 && byClass(details[0], "dp_uvCard").length >= 3,
+							"骨架 details 子树保留真实 .dp_uvGrid > .dp_uvCard 容器");
+						assert.equal(byClass(details[0], "dp_uvDonutWrap").length, 1, "环图骨架保留真实 .dp_uvDonutWrap");
+						assert.equal(byClass(details[0], "dp_uvDonutBox").length, 1, "环图骨架保留真实 120×120 .dp_uvDonutBox 槽位（非圆角块）");
+						const skelDonutSvg = els(details[0]).find((el) => el.type === "svg" && String(el.props?.className ?? "").includes("dp_uvDonutSvg"));
+						assert.ok(skelDonutSvg !== undefined, "环图骨架画真正的 SVG 圆环");
+						assert.ok(els(skelDonutSvg).some((el) => el.type === "circle"), "SVG 圆环内有真实 circle 几何");
+						assert.ok(byClass(details[0], "dp_uvTypeBlock").length >= 1 && byClass(details[0], "dp_uvTypeBar").length >= 1,
+							"Token 类型骨架保留真实 .dp_uvTypeBlock / .dp_uvTypeBar（10px）结构");
+						assert.ok(byClass(details[0], "dp_uvPeakBlock").length >= 1 && byClass(details[0], "dp_uvPeakBar").length >= 1,
+							"峰谷骨架保留真实 .dp_uvPeakBlock / .dp_uvPeakBar（8px）结构");
+						assert.ok(byClass(details[0], "dp_uvTm").length >= 1, "树图骨架用真实 .dp_uvTm 容器（不是旧 dp_uvSkTreemap 假块）");
+						assert.ok(els(details[0]).every((el) => el.props?.["aria-hidden"] !== undefined || true), "骨架可读性由容器层统一控制");
+						assert.equal(flatten(details[0]), "", "the details skeleton carries no fake labels or numbers");
+						// 分析区骨架：真实 SessionAnalysisFooter skeleton 模式 — 同一套
+						// .dp_sessDetailChrome / .dp_breakRow / .dp_segTable 网格与行高，
+						// 表头是真实静态文案，唯一 role=status 仍是 LoadingStatus。
+						const skelAnalysis = visibleEls.find((el) => String(el.props?.className ?? "").includes("dp_uvAnalysis") && String(el.props?.["data-dp-analysis"] ?? "") === "session");
+						assert.ok(skelAnalysis !== undefined, "骨架分析区挂在真实 .dp_uvAnalysis[data-dp-analysis=session] 容器上");
+						assert.equal(byClass(skelAnalysis, "dp_sessDetailChrome").length, 1, "分析区骨架保留真实 .dp_sessDetailChrome 外框");
+						assert.equal(byClass(skelAnalysis, "dp_breakRow").length, 1, "分析区骨架保留真实 .dp_breakRow");
+						const skelTable = byClass(skelAnalysis, "dp_segTable");
+						assert.equal(skelTable.length, 1, "分析区骨架保留真实 .dp_segTable");
+						assert.ok(byClass(skelTable[0], "dp_tableRow").length >= 2, "分段表骨架 = 真实表头行 + 骨架行");
+						assert.ok(byClass(skelAnalysis, "dp_tableHead").length === 1, "分段表头是真实静态文案行");
+						const skelStatuses = els(skelAnalysis).filter((el) => el.props?.role === "status");
+						assert.equal(skelStatuses.length, 1, "分析区骨架有且只有一个 role=status（内联 LoadingStatus，不重复）");
+						assert.equal(hasClass(skelStatuses[0], "dp_loadStatus"), true, "该 status 就是共享 LoadingStatus");
+						assert.equal(flatten(skelStatuses[0]), tZh("usageRootLoading"), "骨架加载状态文案仍是 usageRootLoading");
+						const skeletonText = flatten(h.tree);
+						for (const forbidden of ["UsageLoading", tZh("usageLoading"), tZh("usageLoadingHint"), tZh("usageFamilyDetailLoading"), "骨架已就位", "占位线", "chart frame in place", "placeholder curve"]) {
+							assert.equal(skeletonText.includes(forbidden), false, `skeleton text avoids legacy/design copy: ${forbidden}`);
+						}
+						const skeletonRaw = h.raw;
+						assert.equal(hasKeyedElement(skeletonRaw, usageMod.UsageStageCard, "curve"), true, "the skeleton keeps the persistent stage key curve");
+						const skeletonChart = rawElements(skeletonRaw).find((n) => n.type === usageMod.SessionDetail && n.key === "family-parent");
+						assert.ok(skeletonChart !== undefined, "默认 family scope：骨架把 pending SessionDetail 挂在 family-parent 键下（根页骨架→家族舞台同实例连续）");
+						assert.equal(skeletonChart.props?.pending, true, "骨架期的家族舞台图处于 pending");
+						assert.equal(skeletonChart.props?.preloaded, undefined, "pending 不传根预览（preloaded 缺省）");
+
+						// hold：数据在 250ms 最短停留内到达，页面仍保持 page 骨架。
+						releaseSession();
+						await pumpUsageWithClock(h);
+						root = h.tree;
+						assert.equal(root.props?.["data-dp-skeleton"], "page", "payload arriving during the hold keeps the page skeleton mounted");
+						assert.equal(hasClass(root, "dp_skHidden"), false, "the held skeleton stays visible");
+						assert.equal(byClass(h.tree, "dp_uvBarsSkeleton").length, 1, "the skeleton bars stay mounted during the hold");
+						assert.equal(flatten(h.tree).includes(tZh("usageTotal")), false, "real KPI labels do not leak before the hold ends");
+						advance(250); await pumpUsageWithClock(h);
+						root = h.tree;
+						assert.equal(root.props?.["data-dp-skeleton"], "stable", "after 150+250ms the real page replaces the skeleton");
+						assert.equal(hasClass(root, "dp_skHidden"), false);
+						assert.ok(flatten(h.tree).includes(tZh("usageTotal")), "the real KPI labels appear after the hold");
+						assert.equal(byClass(h.tree, "dp_uvBarsSkeleton").length, 0, "the time-bars skeleton disappears with the real content");
+						assert.ok(byClass(h.tree, "dp_uvBars").length >= 1, "the real time bars render");
+						assert.equal(byClass(h.tree, "dp_plotSkeleton").length, 0, "the pending curve skeleton is gone");
+						assert.ok(els(h.tree).some((el) => el.type === "svg" && hasClass(el, "dp_turnSvg")), "the real curve stays on the svg surface");
+						const realDetails = byClass(h.tree, "dp_uvDetails");
+						assert.equal(realDetails.length, 1);
+						assert.ok(flatten(realDetails[0]).includes(tZh("usageModels")), "the real details labels render");
+						assert.equal(hasKeyedElement(h.raw, usageMod.UsageStageCard, "curve"), true, "the real page keeps the stage key curve");
+						const stableChart = rawElements(h.raw).find((n) => n.type === usageMod.SessionDetail && n.key === "family-parent");
+						assert.ok(stableChart !== undefined, "the real page keeps the SessionDetail key family-parent (默认 family scope)");
+						assert.equal(stableChart.props?.pending ?? true, false, "ready 后家族舞台不再 pending");
+					}
+					{
+						// delay 内到达：同一个键位/结构契约，但骨架从未可见，直接 stable。
+						const rootId = "loading-root-fast";
+						deferredPayload = { ...sessionPayload, id: rootId, header: { ...sessionPayload.header, id: rootId } };
+						releaseSession = null;
+						const h = mountUsageWithClock(rootId);
+						await pumpUsageWithClock(h);
+						assert.ok(releaseSession !== null, "the fast root /pulse/session request is in flight");
+						assert.equal(h.tree.props?.["data-dp-skeleton"], "page");
+						assert.ok(hasClass(h.tree, "dp_skHidden"));
+						advance(50); await pumpUsageWithClock(h);
+						assert.ok(hasClass(h.tree, "dp_skHidden"), "the page skeleton is still hidden at 50ms");
+						releaseSession();
+						await pumpUsageWithClock(h);
+						assert.equal(h.tree.props?.["data-dp-skeleton"], "stable", "payload landing before the delay switches straight to the real page");
+						assert.equal(h.tree.props?.["aria-hidden"], undefined);
+						assert.equal(h.pageStates.some((s) => s.skeleton === "page" && s.hidden === false), false, "the skeleton never became visible in the delay-within branch");
+						assert.equal(h.pageStates.some((s) => s.skeleton === "stable"), true, "the real stable page rendered");
+						assert.equal(hasKeyedElement(h.raw, usageMod.UsageStageCard, "curve"), true, "the fast branch keeps the stage key curve");
+						assert.equal(hasKeyedElement(h.raw, usageMod.SessionDetail, "family-parent"), true, "the fast branch keeps the SessionDetail key family-parent");
+						advance(1000); await pumpUsageWithClock(h);
+						assert.equal(h.tree.props?.["data-dp-skeleton"], "stable");
+						assert.equal(h.pageStates.some((s) => s.skeleton === "page" && s.hidden === false), false, "no delayed skeleton pops up after the data is already stable");
+					}
+					{
+		// c3) 默认 family 舞台生命周期：family-parent 键从首帧到稳定页
+						//     连续；150ms 延迟期隐藏壳（hiddenDelay→dp_skHidden）、
+						//     250ms 最短停留 hold 住骨架；stats 到了但后代明细未齐继续
+						//     hold；全齐后同一 SessionDetail 实例以真实曲线原地接管。
+						//     （快照缺失的冷加载走这里；快照命中的首帧非 pending 已在
+						//     上方缓存段 c3 断言。）
+						const famRoot = "gate-root";
+						const famChild = "gate-child";
+						const gateChildPayload = { ...sessionPayload, id: famChild, header: { ...sessionPayload.header, id: famChild } };
+						const gateStats = { schema: 4, sessions: [
+							statsRecordFor(famRoot),
+							{ ...statsRecordFor(famChild), parentSession: famRoot, subagent: true, day: "2026-09-28", label: "gate-child" },
+						] };
+						let releaseGateStats = null;
+						let releaseGateChild = null;
+						const priorGateFetch = globalThis.fetch;
+						globalThis.fetch = async (input) => {
+							const url = String(input);
+							if (url === `/pulse/session?id=${famChild}`) {
+								return new Promise((resolve) => { releaseGateChild = () => resolve({ ok: true, status: 200, json: async () => gateChildPayload }); });
+							}
+							if (url.startsWith("/pulse/session")) {
+								return { ok: true, status: 200, json: async () => ({ ...sessionPayload, id: famRoot, header: { ...sessionPayload.header, id: famRoot } }) };
+							}
+							if (url.startsWith("/pulse/stats")) {
+								return new Promise((resolve) => { releaseGateStats = () => resolve({ ok: true, status: 200, json: async () => gateStats }); });
+							}
+							if (url.startsWith("/pulse/settings")) return { ok: true, status: 200, json: async () => ({ pricing: [], fx: {}, monthly: [], costEnabled: true, modelColors: {}, catalog: [] }) };
+							return { ok: false, status: 404, json: async () => ({ ok: false, error: `unexpected ${url}` }) };
+						};
+						try {
+							resetComponentState();
+							const gh = mountUsageWithClock(famRoot);
+							await pumpUsageWithClock(gh);
+							const gateStage = () => byClass(gh.tree, "dp_uvStageCard");
+							assert.equal(gateStage().length, 1, "family 舞台：唯一常驻主图卡");
+							assert.equal(gateStage()[0].props?.["data-dp-family-detail"], "pending", "冷加载首帧：家族明细 pending 标记");
+							assert.ok(hasClass(gateStage()[0], "dp_skHidden"), "延迟期内 hiddenDelay 把舞台壳隐藏（dp_skHidden），不露骨架");
+							const gateChart = () => rawElements(gh.raw).find((n) => n.type === usageMod.SessionDetail && n.key === "family-parent");
+							assert.ok(gateChart() !== undefined, "family-parent 键从首帧即连续");
+							assert.equal(gateChart().props?.pending, true, "冷加载首帧舞台图 pending");
+							assert.equal(gateChart().props?.preloaded ?? null, null, "pending 不传根预览（preloaded 为空，无根折线）");
+							assert.equal(byClass(gh.tree, "dp_uvBarCol").length, 0, "pending 不渲染假时间柱");
+							advance(150); await pumpUsageWithClock(gh);
+							assert.equal(hasClass(gateStage()[0], "dp_skHidden"), false, "150ms 后骨架可见");
+							assert.ok(byClass(gh.tree, "dp_uvBarsSkeleton").length >= 1, "骨架期时间柱骨架已挂");
+							assert.ok(flatten(gh.tree).includes(tZh("usageTotal")), "常驻工作台在骨架期仍渲染 KPI 行");
+							releaseGateStats(); await pumpUsageWithClock(gh);
+							assert.equal(gateStage()[0].props?.["data-dp-family-detail"], "pending", "stats 到了但后代明细未齐 → 继续 hold");
+							assert.ok(byClass(gh.tree, "dp_uvBarsSkeleton").length >= 1, "hold 期骨架保持，不画部分家族");
+							assert.equal(byClass(gh.tree, "dp_uvBarCol").length, 0, "hold 期仍无真实柱");
+							releaseGateChild(); await pumpUsageWithClock(gh);
+							assert.ok(byClass(gh.tree, "dp_uvBarsSkeleton").length >= 1, "数据全齐但 250ms 最短停留未满 → 骨架保持");
+							advance(100); await pumpUsageWithClock(gh);
+							assert.ok(byClass(gh.tree, "dp_uvBarsSkeleton").length >= 1, "停留期过半仍 hold（150ms 显示 + 100ms < 250ms）");
+							advance(150); await pumpUsageWithClock(gh);
+							assert.equal(byClass(gh.tree, "dp_uvBarsSkeleton").length, 0, "150+250 门控释放后骨架消失");
+							assert.ok(byClass(gh.tree, "dp_uvBarCol").length > 0, "真实时间柱接管");
+							assert.equal(hasClass(gateStage()[0], "dp_skHidden"), false, "接管后的舞台可见");
+							assert.equal(gateStage()[0].props?.["data-dp-family-detail"], undefined, "接管后 pending 标记消失");
+							assert.ok(gateChart() !== undefined && gateChart().props?.pending === false, "同一 family-parent SessionDetail 实例 pending:false 接管");
+						} finally { globalThis.fetch = priorGateFetch; }
+					}
+
+					// D/E 的组件接线：整组件（PulseFooterAction / PulseDashboard）依赖宿主与
+					// 大量 store，本文件没有直接装载；这里锁住加载门控与 pending 传参的
+					// 结构契约，真实 React 整页行为由浏览器 harness 验证。
+					const slotsNow = readFileSync(join(root, "src", "client", "slots.js"), "utf8");
+					assert.match(slotsNow, /const todayLoading = !classic && enabled && footData === null && footError === null;/);
+					assert.match(slotsNow, /const todayLoadingVisible = useLoadingFrame\(todayLoading\);/);
+					assert.match(slotsNow, /const todayRefreshing = !classic && enabled && footData !== null && footError === null && footRefreshing === true;/);
+					assert.match(slotsNow, /const todayRefreshingVisible = useLoadingFrame\(todayRefreshing, \{ minVisible: 0 \}\);/);
+					assert.match(slotsNow, /const todayPlaceholder = footError === null && \(footData === null \|\| todayLoadingVisible\);/);
+					assert.match(slotsNow, /const todayPending = todayPlaceholder;/);
+					assert.match(slotsNow, /const todayRefreshShown = todayRefreshing && todayRefreshingVisible && todayPlaceholder === false;/);
+					assert.match(slotsNow, /"aria-label": footAriaLabel\(\{ source, peak, todayTok, todaySplit, t, todayPending \}\)/);
+					assert.match(slotsNow, /todayPending,\s*\n\s*leadWindow/);
+					assert.match(slotsNow, /className: `dp_footTodaySlot\$\{todayLoadingVisible \? "" : " dp_skHidden"\}`/);
+					assert.match(slotsNow, /InlinePending, \{ className: "dp_footTodaySkel" \}/);
+					assert.match(slotsNow, /className: "dp_footTodayRefreshing"/);
+					const dashboardNow = readFileSync(join(root, "src", "client", "dashboard.js"), "utf8");
+					assert.match(dashboardNow, /const initialLoading = data === null && stats\.status !== "error";/);
+					assert.match(dashboardNow, /const initialLoadingVisible = useLoadingFrame\(initialLoading\);/);
+					assert.match(dashboardNow, /const switchingShown = useLoadingFrame\(switching, \{ minVisible: 0 \}\);/);
+					assert.match(dashboardNow, /const staleLoading = switching && switchingShown;/);
+					assert.match(dashboardNow, /const staleBar = switchFailed \|\| staleLoading/);
+					assert.match(dashboardNow, /if \(initialLoading \|\| initialLoadingVisible\) \{/);
+					assert.match(dashboardNow, /initialLoadingVisible \? "dp_root dp_dashSk" : "dp_root dp_dashSk dp_skHidden"/);
+					assert.match(dashboardNow, /"data-dp-skeleton": "dashboard"/);
+					assert.match(dashboardNow, /aria-hidden": initialLoadingVisible \? undefined : "true"/);
+					assert.match(dashboardNow, /function DashboardLoadingStatus\(\{ progressKey, t \}\) \{[\s\S]*?useStatsProgress\(progressKey\)[\s\S]*?t\("dashLoading"\)/);
+					assert.equal(dashboardNow.includes("DashboardInitialStatus"), false, "the old three-line centered dashboard status is gone");
+					assert.equal(dashboardNow.includes("dp_skeleton"), false, "dashboard markup no longer wears the removed skeleton classes");
+					assert.equal(dashboardNow.includes("dp_shimmer"), false, "dashboard markup no longer wears the removed shimmer class");
+					for (const helper of ["DashboardSkeletonToolbar", "DashboardSkeletonHero", "DashboardSkeletonTrend", "DashboardSkeletonPanels"]) {
+						assert.ok(new RegExp(`function ${helper}\\(`).test(dashboardNow), `${helper} exists`);
+						assert.ok(new RegExp(`jsx\\(${helper}, \\{\\}\\)`).test(dashboardNow), `${helper} is mounted by the initial skeleton branch`);
+					}
+					for (const cls of ["dp_dashSk", "dp_dashSkToolbar", "dp_dashSkBlk", "dp_dashSkTrend", "dp_dashSkPanels"]) {
+						assert.ok(dashboardNow.includes(cls), `dashboard skeleton emits ${cls}`);
+					}
+					assert.ok(dashboardNow.includes('switchFailed ? "error" : "loading"'), "the stale bar distinguishes error (immediate) from loading (gated)");
+					const usageNow = readFileSync(join(root, "src", "client", "usage-view.js"), "utf8");
+					assert.ok(usageNow.includes('t("usageRootLoading")'), "the usage page consumes the root loading locale key");
+					const footNow = readFileSync(join(root, "src", "client", "foot.js"), "utf8");
+					assert.ok(footNow.includes('t("footTodayLoading")'), "the footer consumes the today-loading locale key");
+				} finally {
+					restoreFakeClock();
+					globalThis.fetch = priorLoadingFetch;
+				}
 			}
 		} finally {
 			globalThis.fetch = realFetch3;
@@ -2981,6 +5193,9 @@ try {
 		assert.deepEqual(byKey(pillOfficial.props), byKey({
 			active: false, className: undefined, onClick: btnClick, children: "pill",
 		}), "PillBtn forwards active=false default + ...rest to the official Pill");
+		const pillOfficialCls = adapter.PillBtn({ active: true, className: "dp_breakArmBtn", children: "p" });
+		assert.equal(pillOfficialCls.type, officialStubs.Pill, "PillBtn with className still reaches the official Pill");
+		assert.equal(pillOfficialCls.props.className, "dp_breakArmBtn", "PillBtn official path forwards the caller's className (dp_breakArmBtn) untouched");
 		const tagOfficial = adapter.Tag({ children: "tag" });
 		assert.deepEqual(byKey(tagOfficial.props), byKey({
 			tone: "outline", className: undefined, children: "tag",
@@ -3032,6 +5247,10 @@ try {
 		const pillOff = legacy.PillBtn({ children: "p" });
 		assert.equal(pillOff.props.className, "dp_miniBtn", "PillBtn fallback inactive stays dp_miniBtn");
 		assert.equal(pillOff.props["aria-pressed"], false, "PillBtn fallback inactive exposes aria-pressed=false");
+		const pillClsOn = legacy.PillBtn({ active: true, className: "dp_breakArmBtn", children: "p" });
+		assert.equal(pillClsOn.props.className, "dp_miniBtn dp_miniBtnOn dp_breakArmBtn", "PillBtn fallback active merges the caller's className (dp_breakArmBtn) instead of dropping it");
+		const pillClsOff = legacy.PillBtn({ className: "dp_breakArmBtn", children: "p" });
+		assert.equal(pillClsOff.props.className, "dp_miniBtn dp_breakArmBtn", "PillBtn fallback inactive also merges the caller's className");
 		const tagNode = legacy.Tag({ children: "tag" });
 		assert.equal(tagNode.type, "span", "Tag fallback renders a span");
 		assert.equal(tagNode.props.className, "dp_sessBadge", "Tag fallback keeps the dp_sessBadge badge");

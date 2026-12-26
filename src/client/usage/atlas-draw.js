@@ -185,6 +185,106 @@ const ATLAS_CURVE_COLOR_FALLBACK = {
     laneLine: "#c8ccd4", laneText: "#7a8190",
 };
 
+/**
+ * 曲线绘图区的骨架几何（按 width/height 归一化）。Canvas 骨架与 SVG
+ * fallback 骨架共用同一组常量，保证两套渲染的视觉语言一致；它们只描述
+ * 「图表结构」，不携带任何真实数值、文字或可交互命中。
+ */
+export const CURVE_SKELETON_GRID_FRACTIONS = Object.freeze([0.04, 0.28, 0.52, 0.76, 0.96]);
+export const CURVE_SKELETON_TURN_BANDS = Object.freeze([
+    Object.freeze([0.035, 0.075]),
+    Object.freeze([0.145, 0.055]),
+    Object.freeze([0.235, 0.095]),
+    Object.freeze([0.375, 0.05]),
+    Object.freeze([0.465, 0.085]),
+    Object.freeze([0.595, 0.06]),
+    Object.freeze([0.70, 0.10]),
+    Object.freeze([0.845, 0.07]),
+]);
+export const CURVE_SKELETON_REF_FRACTIONS = Object.freeze([0.12, 0.31, 0.5, 0.69, 0.88]);
+
+/** 主折线与占位直线共用的描边度量（strokeScale / lineWidth / 半线宽内缩）。 */
+function atlasCurveStrokeMetrics(width, height) {
+    const strokeScale = Math.min(width / 1000, height / 120);
+    const lineWidth = Math.max(1, 2 * strokeScale);
+    return { strokeScale, lineWidth, inset: lineWidth / 2 };
+}
+
+/**
+ * 占位对角线（左下 → 右上，两端各内缩半个线宽）在任意 x 处的 y。
+ * 与 drawCurvePlaceholder 使用同一内缩公式，供 morph 第 0 帧落在同一条线上。
+ */
+export function atlasPlaceholderDiagonalY(px, width, height, lineWidth) {
+    const inset = lineWidth / 2;
+    const x0 = inset;
+    const x1 = width - inset;
+    const y0 = height - inset;
+    const y1 = inset;
+    if (!(x1 > x0)) return height / 2;
+    return y0 + ((px - x0) / (x1 - x0)) * (y1 - y0);
+}
+
+/**
+ * 把主折线的目标顶点向 pending 对角线做线性变形（纯函数，不改入参）。
+ * progress：0 = 同 x 处落在占位对角线上；1 = 原样返回目标顶点；
+ * 中间值 = 同一组 x 坐标上 y 的线性插值。非法/缺省进度按 1 处理。
+ */
+export function applyAtlasCurveMorph(points, { width, height, lineWidth, progress = 1 }) {
+    const p = typeof progress === "number" && Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 1;
+    if (p >= 1 || !Array.isArray(points)) return points;
+    return points.map((pt) => {
+        const diagY = atlasPlaceholderDiagonalY(pt.x, width, height, lineWidth);
+        return { x: pt.x, y: diagY + (pt.y - diagY) * p };
+    });
+}
+
+/**
+ * pending 时曲线绘图区的完整背景骨架：回合带占位、横向网格/基线/顶部
+ * 参考线、竖向虚线刻度参考线。只画结构，不带文字/数值/tooltip；主题色
+ * 来自已解析的 colors（中性 laneLine，低 globalAlpha 保证亮暗都可见）。
+ * 先清屏再画，因此调用方随后应以 `clear: false` 调 drawCurvePlaceholder，
+ * 让同一帧只清一次、且骨架不会被第二次清屏抹掉。
+ */
+export function drawCurveSkeleton(ctx, cfg) {
+    const { width, height, colors } = cfg ?? {};
+    if (!(width > 0) || !(height > 0)) return;
+    const neutral = colors?.laneLine ?? ATLAS_CURVE_COLOR_FALLBACK.laneLine;
+    const scale = Math.min(width / 1000, height / 120);
+    ctx.save();
+    ctx.clearRect(0, 0, width, height);
+    // 1) 回合带占位：宽度/位置有节奏变化、交替低透明度，不带文字。
+    ctx.fillStyle = neutral;
+    for (let i = 0; i < CURVE_SKELETON_TURN_BANDS.length; i += 1) {
+        const [left, bandWidth] = CURVE_SKELETON_TURN_BANDS[i];
+        ctx.globalAlpha = i % 2 === 0 ? 0.10 : 0.065;
+        ctx.fillRect(left * width, 0, bandWidth * width, height);
+    }
+    // 2) 横向网格 + 顶部参考线 + 底部基线（5 条，低对比）。
+    ctx.strokeStyle = neutral;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    for (let i = 0; i < CURVE_SKELETON_GRID_FRACTIONS.length; i += 1) {
+        const gy = CURVE_SKELETON_GRID_FRACTIONS[i] * height;
+        ctx.globalAlpha = i === 0 ? 0.42 : i === CURVE_SKELETON_GRID_FRACTIONS.length - 1 ? 0.52 : 0.24;
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(width, gy);
+        ctx.stroke();
+    }
+    // 3) 竖向虚线刻度参考线。
+    const dash = Math.max(2, 3 * scale);
+    ctx.setLineDash([dash, dash]);
+    ctx.globalAlpha = 0.32;
+    for (let i = 0; i < CURVE_SKELETON_REF_FRACTIONS.length; i += 1) {
+        const gx = CURVE_SKELETON_REF_FRACTIONS[i] * width;
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, height);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
 /** 曲线的主题色（同样只解析一次，由组件按主题缓存）。 */
 export function resolveAtlasCurveColors(root) {
     const out = { ...ATLAS_CURVE_COLOR_FALLBACK };
@@ -209,9 +309,11 @@ export function resolveAtlasCurveColors(root) {
  * 画整张回合曲线（背景回合带、边界虚线、折线、断点、选区带、锚点线）。
  * 输入与旧 SVG 渲染同源：cum 是 {t,y} 的升序数组，view 是当前时间窗，
  * idleMap 是空档压缩映射；x/y 用 CSS 像素直接算，不再生成 SVG 字符串。
+ * 可选 curveMorph（0..1，默认 1）只改变累计主线路径：0 落在 pending
+ * 占位对角线上，1 精确复用真实目标顶点，中间值在同一组 x 上线性插值。
  */
 export function drawCurveAtlas(ctx, cfg) {
-    const { width, height, cum, view, fullYMax, minT, maxT, idleMap = null, turns = [], breaks = [], hoverTurn = null, hoverBreak = null, highlightTurn = null, selFrom = null, selTo = null, anchorT = null, colors, lanes = null, laneMix = 0 } = cfg;
+    const { width, height, cum, view, fullYMax, minT, maxT, idleMap = null, turns = [], breaks = [], hoverTurn = null, hoverBreak = null, highlightTurn = null, selFrom = null, selTo = null, anchorT = null, colors, lanes = null, laneMix = 0, curveMorph = 1 } = cfg;
     if (!(width > 0) || !(height > 0) || !Array.isArray(cum) || cum.length === 0) return;
     const uOf = (tt) => (idleMap === null ? tt : idleMap.toU(Math.max(minT, Math.min(maxT, tt))));
     const uFrom = uOf(view.from);
@@ -346,14 +448,29 @@ export function drawCurveAtlas(ctx, cfg) {
         ctx.fillRect(Math.max(0, x0), band.top, Math.max(0, Math.min(width, x1) - Math.max(0, x0)), Math.max(0, band.bottom - band.top));
         ctx.restore();
     }
-    // 5) 累计折线（只画当前视窗内的点）。
+    // 5) 累计折线（只画当前视窗内的点）。可选 curveMorph（0..1，默认 1）：
+    //    只改变主折线的路径——0 为与 pending 占位线同一条左下→右上对角线，
+    //    (0,1) 在同一组 x 上把每个顶点的 y 从对角线线性插值到真实目标，
+    //    1 原样使用真实目标顶点（默认路径与旧实现逐顶点一致）。
+    const mainLineWidth = Math.max(1, 2 * strokeScale);
+    const morph = typeof curveMorph === "number" && Number.isFinite(curveMorph) ? Math.min(1, Math.max(0, curveMorph)) : 1;
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(x(view.from), y(startY));
-    for (let i = firstVis; i < endVis; i += 1) ctx.lineTo(x(cum[i].t), y(cum[i].y));
-    ctx.lineTo(x(view.to), y(lastY));
+    if (morph >= 1) {
+        // 默认/完成帧：零额外分配，逐点与旧实现完全一致。
+        ctx.moveTo(x(view.from), y(startY));
+        for (let i = firstVis; i < endVis; i += 1) ctx.lineTo(x(cum[i].t), y(cum[i].y));
+        ctx.lineTo(x(view.to), y(lastY));
+    } else {
+        const targetPoints = [{ x: x(view.from), y: y(startY) }];
+        for (let i = firstVis; i < endVis; i += 1) targetPoints.push({ x: x(cum[i].t), y: y(cum[i].y) });
+        targetPoints.push({ x: x(view.to), y: y(lastY) });
+        const mainPoints = applyAtlasCurveMorph(targetPoints, { width, height, lineWidth: mainLineWidth, progress: morph });
+        ctx.moveTo(mainPoints[0].x, mainPoints[0].y);
+        for (let i = 1; i < mainPoints.length; i += 1) ctx.lineTo(mainPoints[i].x, mainPoints[i].y);
+    }
     ctx.strokeStyle = colors.primary;
-    ctx.lineWidth = Math.max(1, 2 * strokeScale);
+    ctx.lineWidth = mainLineWidth;
     ctx.lineJoin = "round";
     ctx.stroke();
     ctx.restore();
@@ -391,4 +508,34 @@ export function drawCurveAtlas(ctx, cfg) {
         ctx.beginPath(); ctx.moveTo(ax, 0); ctx.lineTo(ax, height); ctx.stroke();
         ctx.restore();
     }
+}
+
+/**
+ * 数据尚未到达时的占位曲线：在真实图表 surface 上画一条左下 → 右上的
+ * 直线。只画这根线——没有回合带、断点、选区、锚点或任何数据标签；
+ * 颜色 / 线宽 / 线连接风格与 drawCurveAtlas 的累计折线一致。调用方在
+ * 数据到达后用同一个 ctx（同一张 canvas）调用 drawCurveAtlas 原地重绘，
+ * 不需要卸载或替换 surface。默认（clear:true）先清屏再画线；与
+ * drawCurveSkeleton 同帧组合时传 clear:false（骨架负责那唯一一次清屏）。
+ */
+export function drawCurvePlaceholder(ctx, cfg) {
+    const { width, height, colors, clear = true } = cfg;
+    if (!(width > 0) || !(height > 0)) return;
+    // 与 drawCurveAtlas 的描边换算保持一致（旧 SVG 在 1000×120 的
+    // viewBox 里被非等比拉伸，描边取较小轴的比例）。
+    const { lineWidth, inset } = atlasCurveStrokeMetrics(width, height);
+    // 左右与上下端点都内缩半个线宽，保证描边在四角都不被 surface 裁切。
+    ctx.save();
+    // 单独调用（默认）时先清屏；与 drawCurveSkeleton 同帧组合时传
+    // clear:false，由骨架清屏一次，避免把已经画好的骨架抹掉。
+    if (clear !== false) ctx.clearRect(0, 0, width, height);
+    ctx.beginPath();
+    ctx.moveTo(inset, height - inset);
+    ctx.lineTo(width - inset, inset);
+    ctx.strokeStyle = colors?.primary ?? ATLAS_CURVE_COLOR_FALLBACK.primary;
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = "round";
+    ctx.setLineDash([]);
+    ctx.stroke();
+    ctx.restore();
 }

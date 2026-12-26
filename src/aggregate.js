@@ -21,7 +21,7 @@
 
 import { z } from "zod";
 import { AUX_PRICE_AS, BEIJING_OFFSET_MS, DEFAULT_USD_TO_CNY, PEAK_HOURS, activeCard } from "./pricing/facts.js";
-import { dayStart, localDay, modelKey } from "./pricing/keys.js";
+import { dayStart, daysBetween, localDay, modelKey, shiftDay } from "./pricing/keys.js";
 
 // Calendar primitives live in view/keys.js — their single home — and are
 // re-exported here so existing aggregate imports keep working.
@@ -93,14 +93,14 @@ export function resolveWindow(input, fallbackDays, now = Date.now()) {
   let toDay = validDay(input?.to) ? input.to : undefined;
   if (fromDay === undefined || toDay === undefined) {
     const span = clampDays(input?.days ?? fallbackDays);
-    fromDay = localDay(dayStart(today) - (span - 1) * 86400000);
+    fromDay = shiftDay(today, -(span - 1));
     toDay = today;
   } else if (fromDay > toDay) {
     [fromDay, toDay] = [toDay, fromDay];
   }
-  const span = Math.round((dayStart(toDay) - dayStart(fromDay)) / 86400000) + 1;
+  const span = daysBetween(fromDay, toDay);
   if (span > MAX_WINDOW_DAYS) {
-    fromDay = localDay(dayStart(toDay) - (MAX_WINDOW_DAYS - 1) * 86400000);
+    fromDay = shiftDay(toDay, -(MAX_WINDOW_DAYS - 1));
   }
   return { fromDay, toDay };
 }
@@ -544,7 +544,7 @@ export function pulseProjectionDefinition({ peakHoursFor, stateVersion = PULSE_S
   };
   /** Copy-on-write prune: drop hour maps older than the retention window. */
   const prunedHours = (hoursByDay, latestDay) => {
-    const cutoff = localDay(dayStart(latestDay) - (HOURS_RETENTION_DAYS - 1) * 86400000);
+    const cutoff = shiftDay(latestDay, -(HOURS_RETENTION_DAYS - 1));
     let pruned = null;
     for (const day of Object.keys(hoursByDay)) {
       if (day >= cutoff) continue;
@@ -831,8 +831,8 @@ export function balanceSpendSeries(snapshots, fromDay, toDay) {
     .sort((a, b) => a.t - b.t);
   if (snaps.length === 0) return [];
   const keys = [];
-  for (let day = fromDay; day <= toDay && keys.length <= MAX_WINDOW_DAYS; day = localDay(dayStart(day) + 86400000)) {
-    keys.push(day);
+  for (let offset = 0; offset < daysBetween(fromDay, toDay) && offset < MAX_WINDOW_DAYS; offset += 1) {
+    keys.push(shiftDay(fromDay, offset));
   }
   let cursor = 0;
   let lastSeen = null;
@@ -846,7 +846,7 @@ export function balanceSpendSeries(snapshots, fromDay, toDay) {
     return lastSeen;
   };
   const lastDay = localDay(snaps[snaps.length - 1].t);
-  let prev = endOf(localDay(dayStart(fromDay) - 86400000));
+  let prev = endOf(shiftDay(fromDay, -1));
   return keys.map((day) => {
     const cur = endOf(day);
     // Past the newest snapshot the day is unobserved (still running or not
@@ -985,6 +985,23 @@ export function timelineEvents(events, { id = null, header = null, inheritedEven
       const t = num(event.time);
       const u = compactUsage(event);
       if (t > 0 && u !== null) out.push({ t, ...u });
+    } else if (event.type === "compaction/summary") {
+      // The compaction run's own bill rides the timeline too — the same
+      // usage the projection fold counts, keyed under the provider/model the
+      // event names, so "本会话" detail totals agree with the projection,
+      // the family fold and the dashboard. No usage or no model → nothing
+      // counted, nothing invented (the projection skips it the same way).
+      const t = num(event.time);
+      const u = event.data?.usage;
+      const usage = u !== null && typeof u === "object" ? u : null;
+      const i = num(usage?.inputTokens);
+      const o = num(usage?.outputTokens);
+      const cr = num(usage?.cacheReadTokens);
+      const cw = num(usage?.cacheWriteTokens);
+      const model = event.data?.model;
+      if (t > 0 && i + o + cr + cw > 0 && typeof model === "string" && model !== "") {
+        out.push({ t, i, o, cr, cw, key: modelKey(typeof event.data.provider === "string" ? event.data.provider : "", model) });
+      }
     } else if (event.type === "turn/start") {
       const t = num(event.time);
       if (t > 0) {
@@ -1264,8 +1281,10 @@ function compactUsage(event) {
  * @returns {{schema: number, generatedAt: number, today: string, fromDay: string, toDay: string,
  *   pricing: Array<any>, monthly: string[], topProjects: number, costEnabled: boolean,
  *   fx: {usdToCny: number}, card: any, cardOrigin: string, displayCurrency: string, corpusSessions: number, sessions: Array<WindowedRecord>,
- *   anomalies?: any, balanceSeries?: Array<any>, modelColors?: any, auxShape?: any}}
- *   the JSON payload (the host may pin the optional overlay fields on top).
+ *   anomalies?: any, balanceSeries?: Array<any>, modelColors?: any, auxShape?: any,
+ *   degraded?: boolean, unreadableSessions?: number}}
+ *   the JSON payload (the host may pin the optional overlay fields on top:
+ *   the degradation marker counts the corpus sessions the fold could not read).
  */
 export function buildPayload({ records, fromDay, toDay, pricing = [], topProjects = 8, costEnabled = true, fx = {}, monthly = [], corpusSessions, displayCurrency = "CNY", now = Date.now() }) {
   const today = localDay(now);

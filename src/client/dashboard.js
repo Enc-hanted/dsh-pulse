@@ -16,32 +16,105 @@ import { Toolbar } from "./toolbar.js";
 import { QuotaPanel } from "./quota.js";
 import { exportDailyCsv } from "./csv.js";
 import { Btn, Input, Seg, primitives } from "./adapter.js";
-import { PulseProgress, progressText } from "./pulse-progress.js";
+import { LoadingStatus, SkeletonBlock, SkeletonCircle, SkeletonLine, useLoadingFrame } from "./loading.js";
 import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, costSeries, daysBetween, hourlyCostSeries, moneyCny, hourlySeries, isOfficialProvider, localDay, modelAccentMap, modelKey, moneyParts, reconcileSeries, rollupModelFamilies, sessionGroups, shiftDay, splitModelKey, statsFingerprint } from "./../view.js";
 		//#region dashboard
 
-		/** Progress is isolated behind these two small subscribers: real fold
-		 *  updates re-render the status strip, not the (potentially heavy)
-		 *  dashboard behind it. */
-		function DashboardInitialStatus({ progressKey, t }) {
+		/** Progress is isolated behind this small subscriber: real fold updates
+		 *  re-render the status strip, not the (potentially heavy) skeleton
+		 *  behind it. One shared status line (label + real progress). */
+		function DashboardLoadingStatus({ progressKey, t }) {
 			const progress = useStatsProgress(progressKey);
-			const detail = progress !== null ? progressText(progress, t, "") : "";
-			return jsx("div", { className: "dp_emptyChart", children: jsxs("div", { className: "dp_skeletonStatus", children: [
-				jsx("span", { children: t("loading") }),
-				jsx(PulseProgress, { progress, t, label: detail !== "" ? detail : t("loading") }),
-				detail !== "" && jsx("span", { className: "dp_uvLoadingProgress", children: detail }),
+			return jsx(LoadingStatus, { t, label: t("dashLoading"), progress });
+		}
+
+		/** Window-switch bar: loading is the shared LoadingStatus (one sentence
+		 *  plus one real progress; the optional detail is real phase text);
+		 *  failure is one immediate error sentence and the retry button, with
+		 *  no progress. */
+		function DashboardStaleStatus({ progressKey, t, mode, rangeLabel, onRetry }) {
+			const progress = useStatsProgress(progressKey);
+			if (mode === "error") {
+				return jsxs("div", { className: "dp_staleBar dp_staleErr", role: "status", children: [
+					jsx("span", { children: fill(t("staleError"), { w: rangeLabel }) }),
+					jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn", onClick: onRetry, children: t("retry") }),
+				] });
+			}
+			return jsx("div", { className: "dp_staleBar", children: jsx(LoadingStatus, {
+				t, label: fill(t("loadingWindow"), { w: rangeLabel }), progress,
+			}) });
+		}
+
+		/** Dashboard first-load skeleton — static grey geometry only, no fake
+		 *  numbers or labels; each piece reuses the real card slots (dp_chips
+		 *  hero canvas, chart outer, list/table boxes) so the page keeps its
+		 *  scale. Purely decorative and hidden from assistive technology. */
+		function DashboardSkeletonToolbar() {
+			return jsxs("div", { className: "dp_dashSkToolbar", "aria-hidden": "true", children: [
+				jsx(SkeletonBlock, { className: "dp_dashSkChip dp_dashSkChipMd" }),
+				jsx(SkeletonBlock, { className: "dp_dashSkChip dp_dashSkChipLg" }),
+				jsx(SkeletonBlock, { className: "dp_dashSkChip dp_dashSkChipMd" }),
+				jsx(SkeletonBlock, { className: "dp_dashSkChip dp_dashSkChipSm" }),
+			] });
+		}
+
+		function DashboardSkeletonHero() {
+			const blk = (key) => jsxs("div", { className: "dp_dashSkBlk", children: [
+				jsx(SkeletonLine, { className: "dp_dashSkLabel" }),
+				jsx(SkeletonBlock, { className: "dp_dashSkValue" }),
+				jsx(SkeletonLine, { className: "dp_dashSkNote" }),
+			] }, key);
+			return jsx("div", { className: "dp_chips", "aria-hidden": "true", children: jsxs("div", { className: "dp_chip dp_heroCard", children: [
+				blk("cost"),
+				blk("balance"),
+				jsxs("div", { className: "dp_dashSkBlk dp_dashSkRingBlk", children: [
+					jsx(SkeletonCircle, { className: "dp_dashSkRing" }),
+					jsxs("div", { className: "dp_dashSkRingSide", children: [
+						jsx(SkeletonLine, { className: "dp_dashSkLegendLine" }),
+						jsx(SkeletonLine, { className: "dp_dashSkLegendLine dp_dashSkLegendLineShort" }),
+						jsx(SkeletonLine, { className: "dp_dashSkLegendLine" }),
+					] }),
+				] }, "cache"),
+				jsxs("div", { className: "dp_dashSkFoot", children: [0, 1, 2].map((i) => jsxs("div", { className: "dp_dashSkFootCell", children: [
+					jsx(SkeletonLine, { className: "dp_dashSkFootLabel" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkFootVal" }),
+				] }, i)) }),
 			] }) });
 		}
 
-		function DashboardStaleStatus({ progressKey, t, mode, rangeLabel, onRetry }) {
-			const progress = useStatsProgress(progressKey);
-			const text = fill(t(mode === "error" ? "staleError" : "loadingWindow"), { w: rangeLabel });
-			const detail = mode !== "error" && progress !== null ? progressText(progress, t, "") : "";
-			return jsxs("div", { className: `dp_staleBar${mode === "error" ? " dp_staleErr" : ""}`, role: "status", children: [
-				jsx("span", { children: detail !== "" ? `${text} · ${detail}` : text }),
-				mode === "error"
-					? jsx(Btn, { variant: "outline", size: "sm", fallbackClass: "dp_miniBtn", onClick: onRetry, children: t("retry") })
-					: jsx(PulseProgress, { progress, t, label: detail !== "" ? `${text} · ${detail}` : text }),
+		function DashboardSkeletonTrend() {
+			return jsxs("div", { className: "dp_dashSkTrend", "aria-hidden": "true", children: [
+				jsxs("div", { className: "dp_panelTitle dp_dashSkTrendHead", children: [
+					jsx(SkeletonLine, { className: "dp_dashSkTitle" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkChip dp_dashSkChipSm" }),
+					jsx(SkeletonLine, { className: "dp_dashSkTrendCount" }),
+				] }),
+				jsx("div", { className: "dp_chartOuter", children: jsx(SkeletonBlock, { className: "dp_dashSkPlot" }) }),
+			] });
+		}
+
+		function DashboardSkeletonPanels() {
+			const rows = (kind) => [0, 1, 2, 3, 4].map((i) => kind === "list"
+				? jsxs("div", { className: "dp_dashSkRow", children: [
+					jsx(SkeletonCircle, { className: "dp_dashSkRowDot" }),
+					jsx(SkeletonLine, { className: "dp_dashSkRowName" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkRowBar" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkRowVal" }),
+				] }, `l${i}`)
+				: jsxs("div", { className: "dp_dashSkRow", children: [
+					jsx(SkeletonLine, { className: "dp_dashSkRowLabel" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkRowBar" }),
+					jsx(SkeletonBlock, { className: "dp_dashSkRowVal" }),
+				] }, `b${i}`));
+			return jsxs("div", { className: "dp_dashSkPanels", "aria-hidden": "true", children: [
+				jsxs("div", { className: "dp_dashSkPanel", children: [
+					jsx("div", { className: "dp_panelTitle", children: jsx(SkeletonLine, { className: "dp_dashSkTitle" }) }),
+					jsx("div", { className: "dp_listBox dp_dashSkList", children: rows("bars") }),
+				] }),
+				jsxs("div", { className: "dp_dashSkPanel", children: [
+					jsx("div", { className: "dp_panelTitle", children: jsx(SkeletonLine, { className: "dp_dashSkTitle" }) }),
+					jsx("div", { className: "dp_table dp_dashSkTable", children: rows("list") }),
+				] }),
 			] });
 		}
 		/** Monthly budget panel: a CNY budget input with a progress bar, the
@@ -86,6 +159,7 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 							granularity: "day", from: fromDay, to: toDay,
 							pricing: payload.pricing, fx: payload.fx,
 							auxShape: payload?.auxShape ?? null,
+							auxObserved: payload?.auxObserved ?? null,
 						});
 						const used = view.cost?.configured === true && Number.isFinite(view.cost.total) ? view.cost.total : null;
 						const totalDays = new Date(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0).getDate();
@@ -260,6 +334,7 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 					project,
 					models,
 					auxShape: calib.shape,
+					auxObserved: data.auxObserved ?? null,
 					pricing: data.pricing,
 					fx: data.fx,
 					monthly: data.monthly,
@@ -476,6 +551,11 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 			const stats = usePulseStats(range.from, range.to);
 			const progressKey = `${range.from}:${range.to}`;
 			const data = stats.data;
+			/** First load: no payload yet and not an error (errors show at once,
+			 *  below). The skeleton is gated before every early return so the
+			 *  hook order stays fixed across loading/ready/error renders. */
+			const initialLoading = data === null && stats.status !== "error";
+			const initialLoadingVisible = useLoadingFrame(initialLoading);
 			/** Official balance rides its own endpoint (network-bound, cached
 			 *  server-side) so the stats payload stays local and fast. */
 			const balance = useBalance();
@@ -790,21 +870,27 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 			const staleWindow = data !== null && typeof data.fromDay === "string" && typeof data.toDay === "string"
 				&& (data.fromDay !== range.from || data.toDay !== range.to);
 			/** Range switch in flight or failed: the previous window stays
-			 *  mounted, veiled (.dp_stale), under an explicit status bar — never
-			 *  readable as the new range, never a blank skeleton for a
-			 *  multi-second fold. The veil keys on the store's `busy` flag (raised
-			 *  in the same update that retargets the window) plus the key itself
-			 *  for the one frame before that update; a client-cache hit swaps the
-			 *  data in that very update, so it never flashes. */
+			 *  mounted, never a blank skeleton for a multi-second fold. A
+			 *  client-cache hit swaps the data in the same update, so it never
+			 *  flashes. The veil/loading bar is gated (delay, then immediate
+			 *  removal with minVisible:0): a fast switch shows no flicker, and
+			 *  new data ready during the hold never keeps a false “updating”
+			 *  veil. Failure is not gated — the error bar and veil show at once
+			 *  and retry stays available. */
 			const switching = staleWindow && (stats.busy === true || stats.key !== `${range.from}:${range.to}`);
 			const switchFailed = staleWindow && stats.status === "error";
+			const switchingShown = useLoadingFrame(switching, { minVisible: 0 });
+			/** Only while the switch is still in flight: once data/error lands,
+			 *  the bar disappears in the same render (no stale veil on fresh
+			 *  content while the hook catches up). */
+			const staleLoading = switching && switchingShown;
 			const rootProps = {
 				ref: rootRef,
-				className: `dp_root${switching || switchFailed ? " dp_stale" : ""}`,
+				className: `dp_root${staleLoading || switchFailed ? " dp_stale" : ""}`,
 				"data-dp-theme": theme,
-				"aria-busy": switching ? true : undefined,
+				"aria-busy": staleLoading ? true : undefined,
 			};
-			const staleBar = switching || switchFailed
+			const staleBar = switchFailed || staleLoading
 				? jsx(DashboardStaleStatus, {
 					progressKey, t, mode: switchFailed ? "error" : "loading", rangeLabel, onRetry: () => stats.reload(),
 				})
@@ -828,17 +914,34 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 					] }),
 				] });
 			}
-			if (data === null || stats.status === "loading") {
-				return jsxs("div", { ...rootProps, children: [
-					header,
-					// The toolbar stays interactive across switches (retargeting
-					// is cheap: the store aborts and re-sequences); only the
-					// initial load has no window to source picker options from.
-					view !== null
-						? jsx(Toolbar, { rangeKey, setRangeKey, custom, setCustom, project, setProject: setProjectUser, knownProjects: view.knownProjects, models, onModelToggle: toggleModel, onModelClear: clearModels, knownModels: view.knownModels, names, t, filterSlot: renderPanelsSlot })
-						: jsx("div", { className: "dp_skeleton dp_skeletonShort" }),
-					jsx("div", { className: "dp_skeleton", children: jsx(DashboardInitialStatus, { progressKey, t }) }),
-				] });
+			if (initialLoading || initialLoadingVisible) {
+				/** First-load page skeleton, isomorphic with the real observatory:
+				 *  real header, toolbar when a view already exists, hero/KPI
+				 *  canvas, trend block and the two lower panels. In the delay
+				 *  window it is laid out but hidden (dp_skHidden) so nothing
+				 *  flashes; once shown, it is held until the hook turns false
+				 *  even if the payload arrived during the minimum-visible stay. */
+				return jsxs("div", {
+					...rootProps,
+					className: initialLoadingVisible ? "dp_root dp_dashSk" : "dp_root dp_dashSk dp_skHidden",
+					"data-dp-skeleton": "dashboard",
+					"aria-busy": "true",
+					"aria-hidden": initialLoadingVisible ? undefined : "true",
+					children: [
+						header,
+						// The single loading sentence (real progress when the fold
+						// reports totals, otherwise the shared indeterminate track).
+						jsx("div", { className: "dp_dashSkStatus", children: jsx(DashboardLoadingStatus, { progressKey, t }) }),
+						// The toolbar stays interactive across switches; only the
+						// initial load has no window to source picker options from.
+						view !== null
+							? jsx(Toolbar, { rangeKey, setRangeKey, custom, setCustom, project, setProject: setProjectUser, knownProjects: view.knownProjects, models, onModelToggle: toggleModel, onModelClear: clearModels, knownModels: view.knownModels, names, t, filterSlot: renderPanelsSlot })
+							: jsx(DashboardSkeletonToolbar, {}),
+						jsx(DashboardSkeletonHero, {}),
+						jsx(DashboardSkeletonTrend, {}),
+						jsx(DashboardSkeletonPanels, {}),
+					],
+				});
 			}
 			if (view === null) return null;
 
@@ -1045,6 +1148,9 @@ import { AUX_CALL_FEE, AUX_MODEL_KEY, auxCalibration, buildView, clampSpan, cost
 									? jsx("span", { className: "dp_chipNote", children: fill(t("fxNote"), { r: cost.usdToCny }) })
 									: cost.configured !== true && jsx("span", { className: "dp_costNote", children: t("costHint") }),
 							jsx("span", { className: "dp_costNote", children: t("focusNote") }),
+							view?.auxObserved != null && Number(view.auxObserved.tokens) > 0
+								? jsx("span", { className: "dp_costNote", children: fill(t("auxObservedNote"), { n: fmtTokens(view.auxObserved.tokens), v: moneyParts(view.auxObserved.cost ?? 0, "CNY").text }) })
+								: null,
 						] }),
 						budgetOn && jsx("div", { className: "dp_balanceGrow", children: jsx(BudgetCard, { t }) }),
 					] }),

@@ -73,6 +73,13 @@ export { EMPTY_TOKENS, EMPTY_MODEL_ROW } from "../pricing/tokens.js";
  * @param {{miss: number, hit: number, out: number}} [options.auxShape] - the
  *   aux call shape (learned / manually configured); defaults to the built-in
  *   seed when omitted.
+ * @param {{modelsByDay: object, tiersByDay: object, totals: object}|null} [options.auxObserved]
+ *   - precisely observed UNATTRIBUTED auxiliary usage (no session owns it),
+ *   as served on the payload's optional `auxObserved` field. Folded into the
+ *   window totals, buckets, model rows and cost at the REAL model keys and
+ *   rates — never into the estimate pseudo-model, never into
+ *   sessions/turns/tool-calls. Absent (or null) = nothing observed; the view
+ *   stays byte-identical.
  * @param {Array<any>} [options.pricing]
  * @param {{usdToCny?: number}} [options.fx] - USD→CNY rate for the unified cost display.
  * @param {string[]} [options.monthly] - provider ids billed as a flat monthly
@@ -80,7 +87,7 @@ export { EMPTY_TOKENS, EMPTY_MODEL_ROW } from "../pricing/tokens.js";
  * @returns {{buckets: Array, modelBuckets: Array, bucketCosts: Array, totals: object,
  *   models: Array, projects: Array, cost: object, hasData: boolean, knownProjects: string[], knownModels: string[]}}
  */
-export function buildView(sessions, { granularity = "day", from, to, project = "", model = "", models: modelsOpt = [], pricing = [], fx = {}, monthly = [], auxShape: auxShapeOpt = null }) {
+export function buildView(sessions, { granularity = "day", from, to, project = "", model = "", models: modelsOpt = [], pricing = [], fx = {}, monthly = [], auxShape: auxShapeOpt = null, auxObserved: auxObservedOpt = null }) {
   const keys = rangeKeys(granularity, from, to);
   const index = new Map(keys.map((key, i) => [key, i]));
   const buckets = keys.map((key) => ({ key, sessions: 0, ...EMPTY_TOKENS(), auxSearch: 0, auxTitle: 0 }));
@@ -349,6 +356,49 @@ export function buildView(sessions, { granularity = "day", from, to, project = "
     projects.set(label, projectRow);
   }
 
+  // Precisely observed unattributed auxiliary usage: real model keys, real
+  // rates, exact tokens — additive to the session-folded numbers, never a
+  // session row, never an estimate, never counted into sessions/turns/
+  // tool-calls. Model filters apply with the same semantics as session rows.
+  const observed = auxObservedOpt !== null && typeof auxObservedOpt === "object"
+    && auxObservedOpt.modelsByDay !== null && typeof auxObservedOpt.modelsByDay === "object"
+    ? auxObservedOpt : null;
+  const auxObservedSummary = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tokens: 0, cost: 0 };
+  if (observed !== null) {
+    for (const [day, dayModels] of Object.entries(observed.modelsByDay)) {
+      if (day < from || day > to) continue;
+      const idx = index.get(bucketOf(granularity, day));
+      for (const [modelName, tokens] of Object.entries(dayModels)) {
+        if (tokens === null || typeof tokens !== "object") continue;
+        if (modelSet !== null && !keyMatchesFilter(modelSet, modelName)) continue;
+        const four = {
+          input: tokens.input || 0, output: tokens.output || 0,
+          cacheRead: tokens.cacheRead || 0, cacheWrite: tokens.cacheWrite || 0,
+        };
+        const sum = four.input + four.output + four.cacheRead + four.cacheWrite;
+        if (sum <= 0) continue;
+        const tier = observed.tiersByDay?.[day]?.[modelName];
+        auxObservedSummary.input += four.input;
+        auxObservedSummary.output += four.output;
+        auxObservedSummary.cacheRead += four.cacheRead;
+        auxObservedSummary.cacheWrite += four.cacheWrite;
+        auxObservedSummary.tokens += sum;
+        seenModels.add(modelName);
+        const row = models.get(modelName) ?? EMPTY_MODEL_ROW();
+        addDayModel(row, four, tier);
+        models.set(modelName, row);
+        if (idx !== undefined) {
+          addTokens(buckets[idx], four);
+          addModelBucket(modelBuckets[idx], modelName, four, tier);
+          const before = costAcc.total;
+          addDayCost(idx, day, modelName, four, tier);
+          auxObservedSummary.cost += costAcc.total - before;
+        }
+      }
+    }
+    addTokens(totals, auxObservedSummary);
+  }
+
   // Cache-write tokens were cache misses: they belong in the denominator
   // (see cacheHitRateOf — the one definition both faces read).
   totals.cacheHitRate = cacheHitRateOf(totals);
@@ -391,6 +441,12 @@ export function buildView(sessions, { granularity = "day", from, to, project = "
       }
       : { configured: false, total: null, currency: null, usdToCny, convertedFromUsd: 0, unpriced: costAcc.unpriced, unpricedModels },
     hasData: grandTotal > 0 || totals.sessions > 0,
+    // One restrained summary line's data (the models/cost themselves already
+    // carry the entries through the merged rows above). Absent when nothing
+    // was observed — callers treat missing as "no unattributed usage".
+    ...(auxObservedSummary.tokens > 0
+      ? { auxObserved: { ...auxObservedSummary, cost: Math.round(auxObservedSummary.cost * 1e6) / 1e6 } }
+      : {}),
     knownProjects: [...seenProjects].filter((p) => p !== "").sort(),
     knownModels: [...seenModels].sort(),
   };

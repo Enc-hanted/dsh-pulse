@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, jsx, jsxs } from "../react.js";
+import { SkeletonLine, SkeletonBlock } from "../loading.js";
 
 /**
  * usage/workbench.js — 用量页常驻工作台的布局积木。
@@ -22,8 +23,12 @@ import { useState, useEffect, useRef, jsx, jsxs } from "../react.js";
 				jsx("span", { className: "dp_uvKpiValue", title: k.title ?? k.value, children: k.value }),
 			] }, k.key));
 		}
-		/** KPI 槽：固定高度的单行容器内整组交叉淡化，绝不改变列宽/高度。 */
-		export function UsageKpiStrip({ rows = [] }) {
+		/** KPI 槽：固定高度的单行容器内整组交叉淡化，绝不改变列宽/高度。
+		 *  skeleton 模式是同一组件的加载变体：沿用真实 .dp_uvKpis /
+		 *  .dp_uvKpiLayer / .dp_uvKpi 网格与卡高，只放静态灰条，无假数字/
+		 *  假标签；整组 aria-hidden。 */
+		const USAGE_KPI_SKELETON_COUNT = 5;
+		export function UsageKpiStrip({ rows = [], skeleton = false }) {
 			const signature = rows.map((k) => `${k.key}\u0002${k.label}\u0002${k.value}\u0002${k.title ?? ""}`).join("\u0001");
 			const prevSigRef = useRef(signature);
 			const prevRowsRef = useRef(rows);
@@ -43,6 +48,14 @@ import { useState, useEffect, useRef, jsx, jsxs } from "../react.js";
 				return () => clearTimeout(timer);
 			}, [signature]);
 			const leaving = leavingRef.current;
+			if (skeleton) {
+				return jsxs("div", { className: "dp_uvKpis", "data-dp-kpi-transition": "idle", "aria-hidden": "true", children: [
+					jsx("div", { className: "dp_uvKpiLayer", children: Array.from({ length: USAGE_KPI_SKELETON_COUNT }, (_, i) => jsxs("div", { className: "dp_uvKpi", children: [
+						jsx(SkeletonLine, { className: "dp_uvSkKpiLabel" }),
+						jsx(SkeletonBlock, { className: "dp_uvSkKpiValue" }),
+					] }, `sk${i}`)) }),
+				] });
+			}
 			return jsxs("div", { className: "dp_uvKpis", "data-dp-kpi-transition": leaving !== null ? "mix" : "idle", children: [
 				leaving !== null && jsx("div", { key: "out", className: "dp_uvKpiLayer dp_uvKpiLayerOut", "aria-hidden": true, inert: "", children: kpiRowsNodes(leaving) }),
 				jsx("div", { key: `in:${signature}`, className: "dp_uvKpiLayer dp_uvKpiLayerIn", children: kpiRowsNodes(rows) }),
@@ -80,7 +93,7 @@ import { useState, useEffect, useRef, jsx, jsxs } from "../react.js";
 		/** Shared frame for the two plot layers. The outgoing layer is kept only
 		 *  for the opacity crossfade window and is aria-hidden/inert; it is
 		 *  unmounted afterwards so no hidden canvas/esc listeners stay alive. */
-		export function UsageStageCard({ title, subtitle = null, nav = null, bars = null, plotHead = null, chart = null, turn = null, mode = "overview", sceneKey = mode, wheelBridge = null }) {
+		export function UsageStageCard({ title, subtitle = null, nav = null, bars = null, plotHead = null, chart = null, turn = null, mode = "overview", sceneKey = mode, wheelBridge = null, pending = false, ariaHidden = false, hiddenDelay = false }) {
 			const current = { mode, sceneKey, bars, plotHead, chart, turn };
 			const bodyRef = useRef(null);
 			const prevPropsRef = useRef(current);
@@ -136,10 +149,12 @@ import { useState, useEffect, useRef, jsx, jsxs } from "../react.js";
 				] });
 			};
 			const leaving = leavingRef.current;
-			return jsxs("section", { className: "dp_uvCard dp_uvStageCard", "data-dp-stage": "usage", "data-dp-stage-mode": mode, "data-dp-stage-transition": leaving !== null ? "mix" : "idle", children: [
+			// data-dp-family-detail：家族子代理明细 pending 的稳定状态标记，
+			// 挂在常驻的舞台卡上（不是占位卡）；数据到达后自动消失。
+			return jsxs("section", { className: `dp_uvCard dp_uvStageCard${hiddenDelay ? " dp_skHidden" : ""}`, "data-dp-stage": "usage", "data-dp-stage-mode": mode, "data-dp-stage-transition": leaving !== null ? "mix" : "idle", "data-dp-family-detail": pending ? "pending" : undefined, "aria-hidden": ariaHidden ? "true" : undefined, children: [
 				jsxs("div", { className: "dp_uvCardTitle dp_uvStageHead", children: [
 					jsx("span", { children: title }),
-					subtitle !== null && subtitle !== undefined && jsx("span", { key: `${mode}:${sceneKey}:${String(subtitle)}`, className: "dp_uvCardSub dp_uvStageSubSwap", children: subtitle }),
+					subtitle !== null && subtitle !== undefined && jsx("span", { key: `${mode}:${sceneKey}:${typeof subtitle === "string" ? subtitle : "slot"}`, className: "dp_uvCardSub dp_uvStageSubSwap", children: subtitle }),
 					nav,
 				] }),
 				jsxs("div", { ref: bodyRef, className: "dp_uvStageBody", children: [

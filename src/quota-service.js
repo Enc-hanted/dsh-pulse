@@ -69,7 +69,11 @@ const quotaDomainSpec = defineDomain({
  *  norm lives in src/quota-adapters/types.js; a hand-written code adapter
  *  honoring the same contract remains the escape hatch. */
 function adaptersOf(resolveConfig) {
-  const cardAdapters = PROVIDER_SPECS.map(specAdapter);
+  // `builtIn` marks the data-card adapters: only they may fall back to their
+  // spec's well-known envKeys (see quotaCredentialFor). Custom specs' envKeys
+  // are stripped at the settings boundary (sanitizeQuotaSpecs) AND ignored
+  // here — a saved spec must not read arbitrary ambient env vars.
+  const cardAdapters = PROVIDER_SPECS.map((spec) => ({ ...specAdapter(spec), builtIn: true }));
   const claimedRoutes = new Set(cardAdapters.flatMap((a) => a.routes ?? []));
   const claimedIds = new Set(cardAdapters.map((a) => a.id));
   const custom = [];
@@ -146,7 +150,7 @@ export function createQuotaService({ ctx, resolveConfig, llmServiceOf, llmDescri
         // An unreadable record falls through to the ambient names.
       }
     }
-    for (const envName of adapter.envKeys) {
+    for (const envName of (adapter.builtIn === true ? adapter.envKeys : [])) {
       const value = await resolveRef(envName);
       if (value !== null) return { value, source: envName };
     }
@@ -269,10 +273,14 @@ export function createQuotaService({ ctx, resolveConfig, llmServiceOf, llmDescri
    *  a route's resolved credential, returning the NORMALIZED preview only —
    *  no snapshot write, no cache, no raw payload. The credential lives only
    *  in the probe's single outbound Authorization header. `draft` marks the
-   *  settings page's explicit-body.spec probe: its adapter keeps spec-engine's
-   *  generic hosts[0] fallback for half-written drafts (the probe route's
-   *  same-origin guard is the backstop); card/custom roster specs stay
-   *  strict and refuse an undeclared route variant. */
+   *  settings page's explicit-body.spec probe: it is FULLY ANONYMOUS — no
+   *  credentials.resolve, no stored-record read, no Authorization header —
+   *  so a same-origin caller can only do a credential-free connectivity /
+   *  parse probe (its adapter keeps spec-engine's generic hosts[0] fallback
+   *  for half-written drafts; the route's same-origin guard is the backstop).
+   *  Non-draft roster probes (card spec or saved custom spec) keep the old
+   *  semantics: resolve the route's own credential, refuse with
+   *  {ok:false, configured:false} when none resolves. */
   const probeSpec = async (route, spec, { draft = false } = {}) => {
     // The spec grammar is this service's own boundary: an invalid spec must
     // answer as probe DATA ({ok:false}), never ride a throw to the route's
@@ -286,14 +294,18 @@ export function createQuotaService({ ctx, resolveConfig, llmServiceOf, llmDescri
       return { ok: false, error: `invalid query spec: ${String(error?.message ?? error)}` };
     }
     const adapter = specAdapter(validated, { draft });
-    const credential = await quotaCredentialFor(adapter, route);
-    if (credential === null) return { ok: false, configured: false, error: "no credential resolved" };
+    // Drafts never touch the credential seam — not even a resolve attempt.
+    const credential = draft === true ? null : await quotaCredentialFor(adapter, route);
+    if (draft !== true && credential === null) return { ok: false, configured: false, error: "no credential resolved" };
     try {
       const resolveCredential = async () => credential;
       const result = await adapter.fetchQuota({ route, host: adapter.hostFor(route), resolveCredential });
+      if (draft === true) {
+        return { ok: true, configured: false, credentialSource: "anonymous", plan: result.plan ?? null, fee: result.fee ?? null, windows: result.windows, extras: result.extras };
+      }
       return { ok: true, configured: true, credentialSource: credential.source, plan: result.plan ?? null, fee: result.fee ?? null, windows: result.windows, extras: result.extras };
     } catch (error) {
-      return { ok: false, configured: true, error: String(error?.message ?? "request failed") };
+      return { ok: false, configured: draft !== true, credentialSource: draft === true ? "anonymous" : undefined, error: String(error?.message ?? "request failed") };
     }
   };
   return { serveQuota, getQuota, probeSpec };

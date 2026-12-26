@@ -22,6 +22,21 @@ import { cardDiff, credentialRoutingDiff } from "../pricing/card.js";
 			return 0;
 		}
 
+		/** User-facing release notes shipped with this bundle. Bump `version`
+		 *  together with the notes when DP_BUILD changes; a mismatch hides the
+		 *  block rather than showing stale highlights under a new version. */
+		const ABOUT_NOTES = {
+			version: "0.7.1",
+			keys: ["aboutNoteLoad", "aboutNoteScope", "aboutNoteBreak", "aboutNoteTrust"],
+		};
+		const ABOUT_NOTES_SEEN_KEY = "dsh-pulse:about-notes-seen";
+		const readSeenRelease = () => {
+			try { return typeof localStorage === "undefined" ? null : localStorage.getItem(ABOUT_NOTES_SEEN_KEY); } catch { return null; }
+		};
+		const rememberSeenRelease = (version) => {
+			try { if (typeof localStorage !== "undefined") localStorage.setItem(ABOUT_NOTES_SEEN_KEY, version); } catch { /* storage may be unavailable */ }
+		};
+
 		/** 设置页「数据包」：运行时覆盖入口，位于版本更新之上。状态行报
 	 *  来源/版本/核对日/拉取源；导出当前 active 卡；导入与拉取先过
 	 *  validateCard 与变更预览，确认才应用——绝不自动应用；恢复内置
@@ -206,16 +221,34 @@ import { cardDiff, credentialRoutingDiff } from "../pricing/card.js";
 		] });
 	}
 
-	/** settings.section → 设置页的「关于」：版本 + 手动检查更新。
+	/** settings.section → 设置页的「关于」：版本 + 手动检查更新 + 本次更新。
 		 *
 		 *  One compact line: the running version, the outcome (only after a
 		 *  check), and the button. The check is click-only and one-shot — a
 		 *  single request to `/pulse/update-check`, which the host answers from
 		 *  the npm registry. Nothing runs on mount, nothing polls, and the
 		 *  result is one of four states (checking / up to date / newer /
-		 *  development build) plus a failure line. */
+		 *  development build) plus a failure line. Under that line, the notes
+		 *  for this exact bundle version open on the first visit after an
+		 *  upgrade; acknowledging them stores only that local version string
+		 *  (no network, no telemetry). Once read, the same block stays
+		 *  available as a collapsed row. */
 		export function PulseAboutPanel({ t }) {
 			const [state, setState] = useState({ kind: "idle", latest: null, error: null });
+			const hasNotes = DP_BUILD === ABOUT_NOTES.version;
+			const [notesSeen, setNotesSeen] = useState(() => !hasNotes || readSeenRelease() === DP_BUILD);
+			const [notesOpen, setNotesOpen] = useState(() => !notesSeen);
+			const closeNotes = () => {
+				setNotesOpen(false);
+				if (!notesSeen) {
+					rememberSeenRelease(DP_BUILD);
+					setNotesSeen(true);
+				}
+			};
+			const toggleNotes = () => {
+				if (notesOpen) closeNotes();
+				else setNotesOpen(true);
+			};
 			const check = () => {
 				setState((s) => ({ ...s, kind: "checking", error: null }));
 				fetch("/pulse/update-check", { credentials: "same-origin", headers: { accept: "application/json" } })
@@ -256,6 +289,25 @@ import { cardDiff, credentialRoutingDiff } from "../pricing/card.js";
 						onClick: check,
 						children: t("aboutCheck"),
 					}),
+				] }),
+				hasNotes && jsxs("div", { className: "dp_aboutNotes", children: [
+					jsxs("div", { className: "dp_aboutNotesHead", children: [
+						jsx("span", { className: "dp_setSub", id: "pulse-about-notes-title", children: t("aboutNotesTitle") }),
+						!notesSeen && jsx("span", { className: "dp_aboutNew", children: t("aboutNotesNew") }),
+						jsx("button", {
+							type: "button", className: "dp_setLink dp_aboutNotesToggle",
+							"aria-expanded": notesOpen, "aria-controls": "pulse-about-notes",
+							onClick: toggleNotes,
+							children: t(notesOpen ? "aboutNotesHide" : "aboutNotesShow"),
+						}),
+					] }),
+					notesOpen && jsxs("div", { className: "dp_aboutNotesBody", id: "pulse-about-notes", role: "region", "aria-labelledby": "pulse-about-notes-title", children: [
+						jsx("ul", { className: "dp_aboutNotesList", children: ABOUT_NOTES.keys.map((key) => jsx("li", { children: t(key) }, key)) }),
+						jsxs("div", { className: "dp_aboutNotesFoot", children: [
+							jsx("span", { className: "dp_aboutCompat", children: t("aboutNotesCompat") }),
+							!notesSeen && jsx("button", { type: "button", className: "dp_setLink", onClick: closeNotes, children: t("aboutNotesSeen") }),
+						] }),
+					] }),
 				] }),
 			] });
 		}

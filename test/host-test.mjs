@@ -8,13 +8,18 @@
 import { strict as assert } from "node:assert";
 import { resolve as resolvePath } from "node:path";
 import { apply, Config } from "../src/index.js";
-import { localDay, pulseProjectionDefinition, PULSE_STATE_VERSION } from "../src/aggregate.js";
+import { localDay, dayStart, pulseProjectionDefinition, PULSE_STATE_VERSION } from "../src/aggregate.js";
 import { specAdapter } from "../src/quota-adapters/spec-engine.js";
 import { createQuotaService } from "../src/quota-service.js";
 import { displayAmount } from "../src/view.js";
 import { SEED_CARD, resetCard } from "../src/pricing/facts.js";
 import { VOLATILE_KEYS } from "../src/host/config-schema.js";
+import { isLoopbackHost } from "../src/shared/http.js";
 import { SessionProjectionCache } from "@deepseek-ai/dsh-session-projection-cache";
+import { buildStats, invalidatePayload } from "../src/host/stats-cache.js";
+import { createAuxLedger, auxLedger, setAuxLedger } from "../src/host/aux-ledger.js";
+import { attachAuxObserver } from "../src/host/llm-observer.js";
+import { serveSession, sessionCache } from "../src/host/routes/session.js";
 
 const DAY = 86400000;
 const noon = (offsetDays) => {
@@ -56,6 +61,8 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
   /** Flips the stub corpus to empty, reproducing a harness that just booted
    *  with no session in the store yet. */
   let emptyCorpus = false;
+  /** Services registered through the ctx.provide seam (e.g. pulseRuntime). */
+  const provided = {};
   let userSection = {};
   let pendingSettingsCb = null;
   let llmSection = null;
@@ -360,6 +367,10 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
       return null;
     },
     effect: (fn) => { const disposer = fn(); return () => { if (typeof disposer === "function") disposer(); }; },
+    provide: (name, service) => {
+      provided[name] = service;
+      return () => { if (provided[name] === service) delete provided[name]; };
+    },
     logger: { warn: () => {}, error: (m) => logErrors.push(String(m)), info: (m) => logInfos.push(String(m)) },
     inject: (deps, callback) => {
       const services = {};
@@ -413,6 +424,7 @@ function makeCtx({ withSettings, withLlm = false, deferSettings = false, withCre
     unit: () => registeredUnit,
     registerCount: () => registerCount,
     userSection: () => userSection,
+    service: (name) => provided[name] ?? null,
     mountSettings: () => { const cb = pendingSettingsCb; pendingSettingsCb = null; if (cb !== null) cb(); },
     setLlmSection: (section) => { llmSection = section; },
     setEmptyCorpus: (value) => { emptyCorpus = value === true; },
@@ -506,6 +518,8 @@ assert.equal(payload.topProjects, 8);
 assert.equal(payload.costEnabled, true, "cost enabled by default");
 assert.equal(payload.sessions.length, 2, "broken session skipped, never fatal");
 assert.equal(payload.corpusSessions, 4, "the whole corpus is counted, not just the window");
+assert.equal(payload.degraded, true, "one unreadable session degrades the payload");
+assert.equal(payload.unreadableSessions, 1, "broken1 is the only unreadable session");
 const live = payload.sessions.find((s) => s.id === "live1");
 const cold = payload.sessions.find((s) => s.id === "cold1");
 assert.equal(live.project, "demo");
@@ -531,10 +545,181 @@ assert.deepEqual(env.coldReads[0], { id: "cold1", cut: 3, events: 4 }, "coldSnap
 // the unseeded cold session comes straight from the stored rows — no log read
 const wide = JSON.parse((await env.serve("/pulse/stats?days=8")).body);
 assert.equal(wide.sessions.length, 3, "fast-path session joins the window");
+assert.equal(wide.degraded, true, "the projection-cache hit keeps counting broken1 as unreadable");
+assert.equal(wide.unreadableSessions, 1);
 const cold2 = wide.sessions.find((s) => s.id === "cold2");
 assert.equal(cold2.project, "other");
 assert.equal(cold2.day, daysAgo(6));
 assert.deepEqual(cold2.byDay[daysAgo(6)], { input: 20, output: 5, cacheRead: 100, cacheWrite: 0 });
+
+// --- family-scoped stats: fold only the root session and its descendants ----
+{
+  const env = makeCtx({ withSettings: false, seamGeneration: "0.3" });
+  apply(env.ctx, config);
+  const day = daysAgo(2);
+  const entry = (id, parentSession, live = false) => ({
+    header: {
+      id, createdAt: noon(-2), cwd: demoCwd, isSeeded: false,
+      ...(parentSession === null ? {} : { origin: "subagent", parentSession }),
+    },
+    live, persisted: true,
+  });
+  // Deliberately interleaved: the unrelated tree sits between the root's
+  // children, and a deeper descendant appears before its own parent's sibling.
+  const entries = [
+    entry("unrelated", null),
+    entry("root", null),
+    entry("child-a", "root"),
+    entry("unrelated-child", "unrelated"),
+    entry("grandchild", "child-a"),
+    entry("child-b", "root", true),
+    // a side chain off the root: parentSession names ancestry, not
+    // delegation — it must stay out of the family scope.
+    { header: { id: "side-child", createdAt: noon(-2), cwd: demoCwd, isSeeded: false, origin: "side", parentSession: "root", delegationDepth: 1 }, live: false, persisted: true },
+  ];
+  const values = new Map([
+    ["unrelated", 900], ["root", 100], ["child-a", 300], ["unrelated-child", 800], ["grandchild", 40], ["child-b", 500], ["side-child", 700],
+  ].map(([id, amount]) => [id, {
+    pulseUsage: {
+      byDay: { [day]: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      modelsByDay: { [day]: { "deepseek-v4-flash": { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 } } },
+      hoursByDay: {}, tiersByDay: {}, turnsByDay: { [day]: 1 }, toolCallsByDay: {}, firstDay: day,
+    },
+  }]));
+  env.ctx.sessionQuery.listSessions = async () => entries;
+  if (typeof env.ctx.sessionProjections.snapshot !== "function") throw new Error("snapshot stub missing");
+  const liveValues = values.get("child-b");
+  env.ctx.sessions.get = (id) => (id === "child-b" ? { id } : undefined);
+  env.ctx.sessionProjections.snapshot = (session) => ({ asOfSeq: 5, values: session?.id === "child-b" ? liveValues : {} });
+  const touched = [];
+  env.ctx.sessionProjections.getProjectionsFromCache = (header) => {
+    touched.push(header.id);
+    const hit = values.get(header.id);
+    return hit === undefined ? undefined : { asOfSeq: 4, values: hit };
+  };
+  const window = `from=${daysAgo(4)}&to=${today()}`;
+
+  const scoped = JSON.parse((await env.serve(`/pulse/stats?root=root&${window}`)).body);
+  assert.deepEqual(scoped.sessions.map((s) => s.id), ["root", "child-a", "child-b", "grandchild"],
+    "the family payload carries the root, direct children and nested descendants");
+  assert.deepEqual(touched.slice().sort(), ["child-a", "grandchild", "root"],
+    "only the subtree's persisted projections are read; unrelated sessions are never folded");
+  assert.equal(scoped.corpusSessions, 4, "the scoped corpus count is the family itself (the live child is included)");
+  const familyInput = scoped.sessions.reduce((sum, s) => sum + (s.byDay?.[day]?.input ?? 0), 0);
+  assert.equal(familyInput, 940, "the family totals come from root + descendants only");
+  assert.equal(scoped.degraded, false, "a fully readable family payload is not degraded");
+  assert.equal(scoped.unreadableSessions, 0);
+
+  touched.length = 0;
+  const full = JSON.parse((await env.serve(`/pulse/stats?${window}`)).body);
+  assert.equal(full.sessions.length, 7, "the unscoped dashboard read still returns the whole corpus");
+  assert.equal(full.corpusSessions, 7);
+  assert.deepEqual(touched.slice().sort(), ["child-a", "grandchild", "root", "side-child", "unrelated", "unrelated-child"],
+    "the unscoped read folds every persisted session, as before");
+  const scopedAgain = JSON.parse((await env.serve(`/pulse/stats?root=root&${window}`)).body);
+  assert.deepEqual(scopedAgain.sessions.map((s) => s.id), ["root", "child-a", "child-b", "grandchild"],
+    "a scoped reply cached beside the full reply is never mistaken for the full corpus");
+  assert.equal(scopedAgain.corpusSessions, 4);
+
+  const otherRoot = JSON.parse((await env.serve(`/pulse/stats?root=unrelated&${window}`)).body);
+  assert.deepEqual(otherRoot.sessions.map((s) => s.id), ["unrelated", "unrelated-child"],
+    "another session's scope returns its own subtree only");
+  assert.equal(otherRoot.corpusSessions, 2);
+  const missing = JSON.parse((await env.serve(`/pulse/stats?root=does-not-exist&${window}`)).body);
+  assert.deepEqual(missing.sessions, [], "an unknown root never falls back to the whole corpus");
+  assert.equal(missing.corpusSessions, 0);
+
+  // Per-scope projection LRU: a different window misses the payload TTL but
+  // still hits the scope's warm projection pass — the persisted projections
+  // are NOT re-read, even after other scopes were read in between (≤ 4
+  // scopes live side by side; alternating dashboard ↔ family no longer
+  // evicts the other scope's warm pass).
+  touched.length = 0;
+  const scopedWide = JSON.parse((await env.serve(`/pulse/stats?root=root&from=${daysAgo(9)}&to=${today()}`)).body);
+  assert.equal(scopedWide.corpusSessions, 4);
+  assert.deepEqual(touched.slice().sort(), [],
+    "the family scope's projection cache survives the intervening dashboard and sibling-scope reads");
+  touched.length = 0;
+  const fullWide = JSON.parse((await env.serve(`/pulse/stats?from=${daysAgo(9)}&to=${today()}`)).body);
+  assert.equal(fullWide.corpusSessions, 7);
+  assert.deepEqual(touched.slice().sort(), [],
+    "the dashboard scope's projection cache is warm in the same generation too");
+
+  // Streaming progress reports the scoped total, not the global store size.
+  const streamed = await new Promise((resolve, reject) => {
+    let raw = "";
+    const res = {
+      writableEnded: false,
+      writeHead: () => {},
+      write: (chunk) => { raw += String(chunk); return true; },
+      end: (chunk) => {
+        if (chunk !== undefined) raw += String(chunk);
+        res.writableEnded = true;
+        resolve(raw);
+      },
+    };
+    env.routes[0].handler({
+      url: `/pulse/stats?root=root&from=${daysAgo(5)}&to=${today()}`,
+      method: "GET", headers: { accept: "application/x-ndjson" }, socket: { once: () => {} },
+    }, res).catch(reject);
+  });
+  const frames = streamed.trim().split("\n").map((line) => JSON.parse(line));
+  const progress = frames.filter((f) => f.type === "progress");
+  // The per-scope projection cache is warm here, so the shared persisted
+  // pass is a hit: the first visible frame already reports the three
+  // persisted sessions as counted (the live child folds at read time). What
+  // must hold is the family-scoped total — never the global corpus size.
+  assert.deepEqual(progress[0], { type: "progress", phase: "sessions", done: 3, total: 4 },
+    "the scoped progress reports the family's own session total (persisted pass warm)");
+  assert.equal(progress.some((f) => f.phase === "sessions" && f.total > 4), false,
+    "unrelated corpus sessions never inflate the family progress total");
+  assert.deepEqual(frames.at(-1).payload.sessions.map((s) => s.id), ["root", "child-a", "child-b", "grandchild"]);
+}
+
+// --- a partially unreadable family still serves, flagged degraded -------------
+{
+  const env = makeCtx({ withSettings: false, seamGeneration: "0.3" });
+  apply(env.ctx, config);
+  const day = daysAgo(2);
+  const usage = (amount) => ({
+    pulseUsage: {
+      byDay: { [day]: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      modelsByDay: { [day]: { "deepseek-v4-flash": { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 } } },
+      hoursByDay: {}, tiersByDay: {}, turnsByDay: { [day]: 1 }, toolCallsByDay: {}, firstDay: day,
+    },
+  });
+  env.ctx.sessionQuery.listSessions = async () => [
+    { header: { id: "froot", createdAt: noon(-2), cwd: demoCwd, isSeeded: false }, live: false, persisted: true },
+    { header: { id: "fchild", createdAt: noon(-2), cwd: demoCwd, isSeeded: false, origin: "subagent", parentSession: "froot" }, live: false, persisted: true },
+    { header: { id: "fbroken", createdAt: noon(-2), cwd: demoCwd, isSeeded: false, origin: "subagent", parentSession: "froot" }, live: false, persisted: true },
+  ];
+  const values = new Map([["froot", 100], ["fchild", 40]].map(([id, amount]) => [id, usage(amount)]));
+  env.ctx.sessionProjections.getProjectionsFromCache = (header) => {
+    const hit = values.get(header.id);
+    return hit === undefined ? undefined : { asOfSeq: 4, values: hit };
+  };
+  // fbroken's 0.3 body read fails: sessionData.open throws, the shared
+  // pass remembers the id as unreadable, the rest of the family still folds.
+  const baseGet = env.ctx.get;
+  env.ctx.get = (name) => {
+    if (name !== "sessionData") return baseGet(name);
+    return {
+      open: async (id) => {
+        if (id === "fbroken") throw new Error("no persisted log");
+        return baseGet(name).open(id);
+      },
+    };
+  };
+  const reply = await env.serve(`/pulse/stats?root=froot&from=${daysAgo(4)}&to=${today()}`);
+  assert.equal(reply.status, 200, "a partially unreadable family still serves 200");
+  const partial = JSON.parse(reply.body);
+  assert.deepEqual(partial.sessions.map((s) => s.id), ["froot", "fchild", "fbroken"],
+    "the readable family records still land; the unreadable one folds to an empty record");
+  const brokenRow = partial.sessions.find((s) => s.id === "fbroken");
+  assert.equal(brokenRow.byDay?.[day]?.input ?? 0, 0, "the unreadable session contributes no usage");
+  assert.equal(partial.degraded, true, "the partial family payload is flagged degraded");
+  assert.equal(partial.unreadableSessions, 1, "exactly fbroken counts as unreadable");
+}
 
 // --- dsh 0.3 projection-cache generation: rows + sessionData cold reads ------
 {
@@ -596,6 +781,17 @@ assert.equal(env.registerCount(), 1, "price-only edits never re-register the pro
 const flipped = JSON.parse((await env.serve(`/pulse/stats?from=${daysAgo(4)}&to=${today()}`)).body);
 assert.equal(flipped.costEnabled, false, "disabled flag served after save");
 assert.equal(flipped.displayCurrency, "USD", "display currency reaches the stats payload after save");
+
+// --- pulseRuntime: the read-only live-config service for the optional tool package
+{
+  const runtime = env.service("pulseRuntime");
+  assert.notEqual(runtime, null, "apply() provides the pulseRuntime service");
+  assert.deepEqual(Object.keys(runtime), ["resolveConfig"], "the service exposes resolveConfig only");
+  assert.equal(runtime.resolveConfig().costEnabled, false, "the service reads the live settings (cost was flipped off)");
+  await env.serve("/pulse/settings", { method: "POST", body: { costEnabled: true } });
+  assert.equal(runtime.resolveConfig().costEnabled, true, "the thunk stays live across settings writes");
+  assert.equal(runtime.resolveConfig().usdToCny, 7.05, "the edited fx rate rides the live config");
+}
 
 // a flat rule without peak keeps working through the editor
 const flat = JSON.parse((await env.serve("/pulse/settings", {
@@ -1129,12 +1325,18 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
 {
   const env = makeCtx({ withSettings: "forms", withLlm: true, withCredentials: true, withStorageDomain: true, withQuota: true });
   apply(env.ctx, { ...config, quotaOff: [] });
+  // Instrument the credential seam: the explicit body.spec draft probe must
+  // be fully anonymous — zero resolve attempts.
+  const cred = env.ctx.get("credentials");
+  let resolveCount = 0;
+  const origResolve = cred.resolve.bind(cred);
+  cred.resolve = async (ref) => { resolveCount += 1; return origResolve(ref); };
   const realFetch = globalThis.fetch;
   try {
     globalThis.fetch = async (url, init) => {
       env.fetchCalls.push({ url: String(url), init });
       assert.equal(String(url), "https://probe.example.com/usage", "the probe hits the custom spec's host+path");
-      assert.equal(init.headers.authorization, "zai-test-SECRET-value", "raw scheme: no Bearer prefix");
+      assert.equal(init.headers.authorization, undefined, "a draft probe is anonymous: no Authorization header");
       return { ok: true, status: 200, json: async () => ({ pct: 42 }) };
     };
     const customSpec = {
@@ -1147,6 +1349,9 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
     const before = env.quotaState().snapshots.length;
     const probed = JSON.parse((await env.serve("/pulse/quota/probe", { method: "POST", body: { route: "zai-coding-cn", spec: customSpec } })).body);
     assert.equal(probed.ok, true);
+    assert.equal(probed.configured, false, "a draft probe reports itself anonymous");
+    assert.equal(probed.credentialSource, "anonymous");
+    assert.equal(resolveCount, 0, "a draft probe never touches the credential seam");
     assert.equal(probed.windows[0].usedPct, 42, "the probe returns the normalized preview");
     assert.equal(env.quotaState().snapshots.length, before, "a probe never writes snapshots");
     assert.equal(JSON.stringify(probed).includes("SECRET"), false, "no credential material in the probe reply");
@@ -1162,6 +1367,7 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
     const patch = env.formCalls[env.formCalls.length - 1].patch;
     assert.equal(patch.footSource, "zai-coding-cn");
     assert.deepEqual(Object.keys(patch.quotaSpecs), ["my-route"], "invalid custom specs are dropped at the boundary");
+    assert.deepEqual(patch.quotaSpecs["my-route"].envKeys, [], "a saved custom spec's envKeys are stripped — no ambient env reads");
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -1298,19 +1504,23 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
       body: { quotaSpecs: { "booby-route": booby }, revision: settings.revision },
     });
     assert.equal(JSON.parse(saved.body).ok, true, "the spec validates into the custom roster");
-    // Roster posture (no body.spec): refuse, and fire nothing anywhere.
+    // Roster posture (no body.spec): the saved spec's envKeys were stripped,
+    // no record/describe binding exists for the route → no credential
+    // resolves, and the probe answers the standard no-credential shape. The
+    // hostFor refusal itself is covered at the unit level above.
     const strictProbe = JSON.parse((await env.serve("/pulse/quota/probe", { method: "POST", body: { route: "booby-route" } })).body);
-    assert.equal(strictProbe.ok, false, "a roster-sourced probe refuses the undeclared variant");
-    assert.ok(/no host variant/.test(String(strictProbe.error)), `the refusal names the discipline: ${strictProbe.error}`);
+    assert.equal(strictProbe.ok, false, "a roster-sourced probe without a route binding refuses");
+    assert.equal(strictProbe.configured, false);
+    assert.equal(strictProbe.error, "no credential resolved");
     assert.equal(calls.length, 0, "no outbound request for a refused probe");
     assert.equal(calls.some((c) => c.url.includes("wrong.example")), false, "hosts[0] was never aimed at the refused route");
     // Draft posture (explicit body.spec): the fallback fetches hosts[0],
-    // still under exactly one Authorization header.
+    // fully anonymous — no Authorization header at all.
     const draftProbe = JSON.parse((await env.serve("/pulse/quota/probe", { method: "POST", body: { route: "booby-route", spec: booby } })).body);
     assert.equal(draftProbe.ok, true, "the draft probe rides the generic fallback");
     assert.equal(draftProbe.windows[0].usedPct, 7, "and parses the reply into the normalized preview");
     assert.equal(calls[0]?.url, "https://wrong.example/usage", "the draft's fallback aims hosts[0]");
-    assert.equal(calls[0]?.authorization, "Bearer zai-test-SECRET-value", "still exactly one auth header");
+    assert.equal(calls[0]?.authorization, undefined, "a draft probe sends no Authorization header");
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -1375,6 +1585,24 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
   // the LRU cache serves the repeat with an identical shape
   const again = JSON.parse((await env.serve("/pulse/session?id=live1")).body);
   assert.deepEqual(again.events, tl.events);
+  // A live session bypasses the timeline cache entirely: every read hits
+  // the log again, so newly committed usage is visible on the next GET.
+  let liveLogReads = 0;
+  const baseReadSession = env.ctx.sessionQuery.readSession;
+  env.ctx.sessionQuery.readSession = async (id) => {
+    const loaded = await baseReadSession(id);
+    if (id === "live1") {
+      liveLogReads += 1;
+      if (liveLogReads === 2) loaded.events[1].data.usage.inputTokens = 999;
+    }
+    return loaded;
+  };
+  const fresh1 = JSON.parse((await env.serve("/pulse/session?id=live1")).body);
+  assert.equal(fresh1.events[0].i, 100, "a live session re-reads the log (still the committed usage)");
+  const fresh2 = JSON.parse((await env.serve("/pulse/session?id=live1")).body);
+  assert.equal(fresh2.events[0].i, 999, "the next live read re-reads the log and sees the new usage");
+  assert.equal(liveLogReads, 2, "both live reads bypassed the timeline cache and hit readSession");
+  env.ctx.sessionQuery.readSession = baseReadSession;
   // subagent header identity rides along
   const sub = JSON.parse((await env.serve("/pulse/session?id=cold1")).body);
   assert.equal(sub.header.origin, "subagent");
@@ -1807,6 +2035,19 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
   }
 }
 
+// --- isLoopbackHost: strict literal discipline ------------------------------
+// `startsWith("127.")` treated `127.evil.com` / `127.0.0.1.nip.io` as
+// loopback, letting a remote http host ride the local-mirror allowance (and,
+// in the balance baseURL gate, a plaintext header carrying the API key).
+{
+  for (const yes of ["localhost", "foo.localhost", "127.0.0.1", "127.9.9.9", "::1", "[::1]"]) {
+    assert.equal(isLoopbackHost(yes), true, `${yes} is loopback`);
+  }
+  for (const no of ["127.evil.com", "127.0.0.1.nip.io", "128.0.0.1", "127.1", "127.0.0.999", "0x7f.1", "example.com", "", "127.0.0.0.1"]) {
+    assert.equal(isLoopbackHost(no), false, `${no} is NOT loopback`);
+  }
+}
+
 // --- reset mirrors refreshCard: display rate re-derives, aux retarget refolds
 // refreshCard re-applies the display rate because the card carries the
 // DEFAULT_USD_TO_CNY fallback; the reset route (restoring the seed) must do
@@ -2108,6 +2349,306 @@ assert.ok(env.coldReads.length <= before + 3, "shared flight reads the cold corp
   assert.equal(anotherPeakChange.refold, true, "the re-register still happens");
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(env.listCalls(), listsAtDispose, "a disposed warm-up never lists the corpus again");
+}
+
+// --- inflight epoch isolation: a stale-epoch flight is never reused or written back
+{
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  let entered = null;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let snapshotCalls = 0;
+  const windowA = { from: daysAgo(4), to: today() };
+  const first = buildStats(env.ctx, () => ({ ...config, costEnabled: true }), windowA, () => {
+    snapshotCalls += 1;
+    if (snapshotCalls === 1) {
+      entered?.();
+      return gate.then(() => null); // park the first fold at its tail
+    }
+    return null;
+  });
+  await new Promise((r) => { entered = r; });
+  invalidatePayload();
+  const second = await buildStats(env.ctx, () => ({ ...config, costEnabled: false }), windowA, () => null);
+  assert.equal(second.costEnabled, false, "the fresh fold runs under config B, not the parked stale flight");
+  release();
+  const firstPayload = await first;
+  assert.equal(firstPayload.costEnabled, true, "the stale flight keeps its own epoch's config");
+  const later = await buildStats(env.ctx, () => ({ ...config, costEnabled: false }), { from: daysAgo(5), to: today() }, () => null);
+  assert.equal(later.costEnabled, false, "the stale flight never wrote its old config back into the caches");
+}
+
+// --- a superseded projection flight never overwrites the newer pass -----------
+{
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  let releaseP1;
+  const gate = new Promise((r) => { releaseP1 = r; });
+  let logReads = 0;
+  env.ctx.sessionQuery.readSession = async (id) => {
+    logReads += 1;
+    if (id === "p1" && logReads === 1) await gate; // park the first fold here
+    return { session: { id, createdAt: noon(-2), isSeeded: false }, inheritedEventCount: 0, events: [] };
+  };
+  let corpus = ["p1"];
+  env.ctx.sessionQuery.listSessions = async () =>
+    corpus.map((id) => ({ header: { id, createdAt: noon(-2), isSeeded: false }, live: false, persisted: true }));
+  // F1 (corpus p1) parks inside p1's persisted read, same scope "" + epoch.
+  const first = buildStats(env.ctx, () => ({ ...config }), { from: daysAgo(4), to: today() }, () => null);
+  for (let i = 0; i < 200 && logReads === 0; i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(logReads, 1, "the first fold is parked inside p1's persisted read");
+  // The corpus grows under the same scope: F2 takes over and completes first.
+  corpus = ["p1", "p2"];
+  const second = await buildStats(env.ctx, () => ({ ...config }), { from: daysAgo(5), to: today() }, () => null);
+  assert.equal(second.sessions.length, 2, "the fresh pass folds the grown corpus");
+  releaseP1();
+  const firstPayload = await first;
+  assert.equal(firstPayload.sessions.length, 1, "the stale flight finishes for its own awaiter");
+  const readsAtStale = logReads;
+  // A different window misses the payload TTL; the projection cache must
+  // still hold F2's entry — the superseded F1 (corpus p1) must not have
+  // overwritten it (the old code passed the epoch/generation checks here).
+  const later = await buildStats(env.ctx, () => ({ ...config }), { from: daysAgo(6), to: today() }, () => null);
+  assert.equal(later.sessions.length, 2);
+  assert.equal(logReads, readsAtStale, "the warm projection cache survived the stale flight's completion");
+}
+
+// --- llm observer (attachAuxObserver): bystander capture & exclusion matrix ---
+{
+  // The `attached` guard is a MODULE-LEVEL WeakSet: every scenario mounts a
+  // FRESH fake lctx object so scenarios can never suppress each other.
+  const fakeLctx = () => {
+    const handlers = new Map();
+    let live = 0;
+    return {
+      handlers,
+      liveCount: () => live,
+      on: (event, handler) => {
+        handlers.set(event, handler);
+        live += 1;
+        return () => {
+          if (handlers.get(event) === handler) handlers.delete(event);
+          live -= 1;
+        };
+      },
+    };
+  };
+  const memLedger = () => createAuxLedger({ ctx: {} }); // storage absent → memory-only
+  const gen = (chunks) => () => (async function* () { yield* chunks; })();
+  const consume = async (stream) => {
+    const collected = [];
+    let error = null;
+    try { for await (const chunk of stream) collected.push(chunk); } catch (e) { error = e; }
+    return { collected, error };
+  };
+  const S1 = { alive: true }; // "the live turn signal" for session m1
+  const S2 = { alive: true }; // an untracked third-party signal
+  const U = (i, o = 0) => ({ type: "usage", usage: { inputTokens: i, outputTokens: o, cacheReadTokens: 0, cacheWriteTokens: 0 } });
+
+  // registration shape, next() contract, disposer, double-attach guard
+  {
+    const lctx = fakeLctx();
+    const ledger = memLedger();
+    const dispose = attachAuxObserver(lctx, ledger);
+    assert.equal(typeof dispose, "function", "a fresh lctx yields a disposer");
+    assert.equal(lctx.handlers.has("agent/request"), true, "the agent/request waterfall listener is registered");
+    assert.equal(lctx.handlers.has("llm/stream"), true, "the llm/stream waterfall listener is registered");
+    assert.equal(attachAuxObserver(lctx, memLedger()), null, "a double attach on the SAME (still attached) lctx is refused");
+    let nextCalled = 0;
+    const out = lctx.handlers.get("agent/request")({ agent: { session: { id: "m1" } }, signal: S1 }, () => { nextCalled += 1; return "NEXT"; });
+    assert.equal(nextCalled, 1, "the agent/request listener always calls next()");
+    assert.equal(out, "NEXT", "…and passes the waterfall value through");
+    assert.equal(dispose(), undefined, "the disposer detaches both handlers");
+    assert.equal(lctx.handlers.has("agent/request"), false);
+    assert.equal(lctx.handlers.has("llm/stream"), false);
+    assert.equal(typeof attachAuxObserver(lctx, memLedger()), "function", "after the disposer ran, the same lctx may attach again");
+    assert.equal(attachAuxObserver(null, memLedger()), null, "no lctx at all is refused");
+    assert.equal(attachAuxObserver(fakeLctx(), { record: "not a function" }), null, "a ledger without record() is refused");
+  }
+
+  // exclusion: the live-turn main conversation is never recorded
+  {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    lctx.handlers.get("agent/request")({ agent: { session: { id: "m1" } }, signal: S1 }, () => "ok");
+    const chunks = [{ type: "text", text: "a" }, U(100, 10)];
+    const { collected, error } = await consume(lctx.handlers.get("llm/stream")({ sessionId: "m1", signal: S1 }, gen(chunks)));
+    assert.equal(error, null);
+    assert.equal(collected.length, 2, "excluded main-loop chunks still pass through");
+    assert.equal(collected[0], chunks[0], "chunk objects are identical (no copies, no rewrites)");
+    assert.equal(collected[1], chunks[1]);
+    await ledger.ready;
+    assert.deepEqual(ledger.sessionEntries("m1"), [], "the live-turn main-loop call is never recorded");
+  }
+
+  // exclusion: purpose-less + session-bound + deep-frozen options (no turn
+  // signal ever observed) — the belt-and-braces agent-loop rule
+  {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const { collected } = await consume(lctx.handlers.get("llm/stream")(Object.freeze({ sessionId: "f1", signal: S2 }), gen([U(9)])));
+    assert.equal(collected.length, 1, "frozen excluded calls still pass chunks through");
+    await ledger.ready;
+    assert.deepEqual(ledger.sessionEntries("f1"), [], "a frozen purpose-less session-bound call is excluded");
+  }
+
+  // exclusion: compaction / session-title carry the log's own accounting
+  for (const purpose of ["compaction", "session-title"]) {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const { collected } = await consume(lctx.handlers.get("llm/stream")({ sessionId: "c1", purpose, signal: S2 }, gen([U(500)])));
+    assert.equal(collected.length, 1);
+    await ledger.ready;
+    assert.deepEqual(ledger.sessionEntries("c1"), [], `purpose ${purpose} is never recorded (the log owns it)`);
+    await ledger.dispose();
+  }
+
+  // capture: timeline-report, unknown purposes, non-main purpose-less calls
+  for (const [label, options] of [
+    ["timeline-report", { sessionId: "t1", purpose: "timeline-report", signal: S2 }],
+    ["a vendor purpose", { sessionId: "t1", purpose: "vendor-thing", signal: S2 }],
+    ["purpose-less with a foreign signal", { sessionId: "t1", signal: S2 }],
+    ["purpose-less with NO signal", { sessionId: "t1" }],
+  ]) {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const { collected } = await consume(lctx.handlers.get("llm/stream")({ ...options, provider: "deepseek-official", model: "deepseek-v4-flash" }, gen([U(33, 4)])));
+    assert.equal(collected.length, 1, `${label}: chunks pass through`);
+    await ledger.ready;
+    const entries = ledger.sessionEntries("t1");
+    assert.equal(entries.length, 1, `${label}: captured into the session ledger`);
+    assert.deepEqual([entries[0].i, entries[0].o], [33, 4]);
+    await ledger.dispose();
+  }
+
+  // capture without a sessionId → the unattributed summary, never a session row
+  {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const { collected } = await consume(lctx.handlers.get("llm/stream")({ purpose: "timeline-report", provider: "zai-coding-cn", model: "glm-5.3" }, gen([U(5, 2)])));
+    assert.equal(collected.length, 1);
+    await ledger.ready;
+    assert.deepEqual(ledger.sessionEntries(""), [], "no session id → no session row");
+    const summary = ledger.unattributedSummary(() => [], daysAgo(1), today());
+    assert.notEqual(summary, null, "the unattributed summary sees the record");
+    assert.deepEqual(summary.totals, { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, tokens: 7 });
+    assert.notEqual(summary.modelsByDay[today()]?.["zai-coding-cn\u0000glm-5.3"], undefined, "the observed model keeps its real key");
+    await ledger.dispose();
+  }
+
+  // only the LAST usage chunk of a stream is recorded
+  {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const { collected } = await consume(lctx.handlers.get("llm/stream")({ sessionId: "lu", purpose: "p" }, gen([U(1), { type: "text", text: "x" }, U(7, 3)])));
+    assert.deepEqual(collected.map((c) => c.type), ["usage", "text", "usage"], "every chunk passes in order");
+    await ledger.ready;
+    const entries = ledger.sessionEntries("lu");
+    assert.equal(entries.length, 1);
+    assert.deepEqual([entries[0].i, entries[0].o], [7, 3], "the last usage chunk wins, earlier ones are dropped");
+    await ledger.dispose();
+  }
+
+  // downstream errors propagate untouched; usage already received is still recorded
+  {
+    const ledger = memLedger();
+    const lctx = fakeLctx();
+    attachAuxObserver(lctx, ledger);
+    const inner = (async function* () { yield { type: "text" }; yield U(8, 1); throw new Error("boom"); })();
+    let caught = null;
+    try { for await (const chunk of lctx.handlers.get("llm/stream")({ sessionId: "err1", purpose: "p" }, () => inner)) { void chunk; } } catch (e) { caught = e; }
+    assert.equal(caught?.message, "boom", "the consumer still sees the downstream error");
+    await ledger.ready;
+    const entries = ledger.sessionEntries("err1");
+    assert.equal(entries.length, 1, "usage consumed before the failure is still recorded");
+    assert.deepEqual([entries[0].i, entries[0].o], [8, 1]);
+    // a stream with NO usage chunk records nothing
+    const ledger2 = memLedger();
+    const lctx2 = fakeLctx();
+    attachAuxObserver(lctx2, ledger2);
+    await consume(lctx2.handlers.get("llm/stream")({ sessionId: "nu", purpose: "p" }, gen([{ type: "text", text: "no usage" }])));
+    await ledger2.ready;
+    assert.deepEqual(ledger2.sessionEntries("nu"), [], "no usage chunk → nothing is invented");
+    await ledger.dispose();
+    await ledger2.dispose();
+  }
+
+  // a throwing ledger.record must never affect the passthrough
+  {
+    const throwingLedger = { record: () => { throw new Error("bookkeeping exploded"); } };
+    const lctx = fakeLctx();
+    assert.notEqual(attachAuxObserver(lctx, throwingLedger), null);
+    const { collected, error } = await consume(lctx.handlers.get("llm/stream")({ purpose: "p" }, gen([U(5), U(6)])));
+    assert.equal(error, null, "observer-side bookkeeping failures are swallowed");
+    assert.deepEqual(collected.map((c) => c.usage.inputTokens), [5, 6], "…and the stream flows untouched");
+  }
+}
+
+// --- /pulse/session: the aux ledger's synthetic token events merge & sort ------
+{
+  const ledger = createAuxLedger({
+    ctx: {},
+    // mirror apply()'s onRecord hook: a recorded entry drops the cached timeline
+    onRecord: (entry) => { if (entry.sessionId !== undefined) sessionCache.delete(entry.sessionId); },
+  });
+  const auxAt = noon(0) - 60000; // today, just before "now"
+  assert.equal(ledger.record({ at: auxAt, provider: "deepseek-official", model: "deepseek-v4-flash", usage: { inputTokens: 7, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 }, sessionId: "aux-s" }), true);
+  setAuxLedger(ledger);
+  sessionCache.delete("aux-s");
+  const deps = {
+    ctx: {
+      sessionQuery: { readSession: async (id) => ({ session: { id, createdAt: noon(-1) }, inheritedEventCount: 0, events: [{ type: "turn/start", time: noon(-1) }] }) },
+      sessions: { get: () => undefined },
+      logger: { warn: () => {} },
+    },
+    clientMessageOf: (error) => String(error?.name ?? "request failed"),
+  };
+  let raw = "";
+  let status = 0;
+  const res = { writeHead: (code) => { status = code; }, end: (chunk) => { raw = chunk === undefined ? "" : String(chunk); } };
+  await serveSession(deps, { method: "GET" }, res, new URL("http://x/pulse/session?id=aux-s"));
+  assert.equal(status, 200);
+  const payload = JSON.parse(raw);
+  assert.equal(payload.id, "aux-s");
+  const tokenEvents = payload.events.filter((e) => typeof e.i === "number" && typeof e.key === "string");
+  assert.equal(tokenEvents.length, 1, "the ledger contributes exactly one synthetic token event");
+  assert.deepEqual({ i: tokenEvents[0].i, o: tokenEvents[0].o, cr: tokenEvents[0].cr, cw: tokenEvents[0].cw, key: tokenEvents[0].key },
+    { i: 7, o: 3, cr: 0, cw: 0, key: "deepseek-official\u0000deepseek-v4-flash" }, "the synthetic event carries the bucket's tokens and real model key");
+  assert.equal(tokenEvents[0].t, dayStart(localDay(auxAt)) + new Date(auxAt).getHours() * 3600000 + 1800000, "the synthetic t is the hour midpoint");
+  const times = payload.events.map((e) => e.t);
+  assert.deepEqual(times, [...times].sort((a, b) => a - b), "real + synthetic events are time-ordered");
+  assert.equal(sessionCache.has("aux-s"), true, "the non-live result lands in the session cache");
+  ledger.record({ at: auxAt, provider: "deepseek-official", model: "deepseek-v4-flash", usage: { inputTokens: 1 }, sessionId: "aux-s" });
+  assert.equal(sessionCache.has("aux-s"), false, "onRecord drops the cached timeline for the recorded session");
+  sessionCache.delete("aux-s");
+  setAuxLedger(null);
+  await ledger.dispose();
+}
+
+// --- buildStats: the global payload carries auxObserved, family scopes do not --
+{
+  const env = makeCtx({ withSettings: false });
+  apply(env.ctx, config);
+  const led = auxLedger();
+  assert.notEqual(led, null, "apply() installs the module-level aux ledger");
+  led.record({ at: Date.now(), provider: "zai-coding-cn", model: "glm-5.3", usage: { inputTokens: 11, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 }, purpose: "timeline-report" });
+  const win = `from=${daysAgo(2)}&to=${today()}`;
+  const globalPayload = JSON.parse((await env.serve(`/pulse/stats?${win}`)).body);
+  assert.equal(globalPayload.auxObserved?.totals?.input, 11, "the global (scope '') payload carries the unattributed observed summary");
+  assert.notEqual(globalPayload.auxObserved.modelsByDay[today()]?.["zai-coding-cn\u0000glm-5.3"], undefined, "observed models ride their real keys");
+  const scoped = JSON.parse((await env.serve(`/pulse/stats?root=live1&${win}`)).body);
+  assert.equal(scoped.auxObserved, undefined, "a family-scoped payload never carries the global unattributed summary");
+  const liveRow = globalPayload.sessions.find((s) => s.id === "live1");
+  assert.equal(liveRow.byDay[today()]?.input ?? 0, 0, "unattributed usage is never squeezed into a session row");
+  setAuxLedger(null);
+  invalidatePayload();
 }
 
 console.log("host-test: route, windowing, dedupe, settings surface and update check all passed");

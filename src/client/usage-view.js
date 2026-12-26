@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, jsx, jsxs } from "./react.js";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, jsx, jsxs } from "./react.js";
 import { Btn, Seg } from "./adapter.js";
 import { catalogNames, useCatalog } from "./stores/catalog.js";
 import { fill } from "./i18n.js";
@@ -9,13 +9,14 @@ import { SessionDetail, SessionAnalysisFooter, SessionPlotHead, SessionTurnTools
 import { quotaDur } from "./quota.js";
 import { bucketTotal, fmtDurShort } from "./usage/shared.js";
 import { UsageLoading, UsageError, UsageNoData } from "./usage/status.js";
-import { UsageDonut, UsageTypeBar, UsagePeakBar, UsageTimeBars, UsageTools, turnKpiRows } from "./usage/overview.js";
+import { UsageDonut, UsageTypeBar, UsagePeakBar, UsageTimeBars, UsageTimeBarsSkeleton, UsageTools, turnKpiRows } from "./usage/overview.js";
 import { usageHourlyGroups } from "./usage/time-buckets.js";
 import { UsageTurnDeep, UsageTurnPage, UsageTurnStageNav } from "./usage/turn-page.js";
 import { UsageStepMix, timeWindowToSteps, stepsToTimeWindow } from "./usage/step-mix.js";
 import { UsageTreemap, UsageRestFootnote, turnItemsOf } from "./usage/treemap.js";
 import { UsageKpiStrip, UsageStageCard, UsageDetailsSwap } from "./usage/workbench.js";
-import { useSessionPayload, useSettings, useFamilyPayload, useFamilyActivity, useChildPayload } from "./usage/usage-fetch.js";
+import { useSessionPayload, useSettings, useFamilyPayload, useFamilyActivity, useChildPayload, seedChildCacheFromSession } from "./usage/usage-fetch.js";
+import { familySnapshotKey, readFamilySnapshot, writeFamilySnapshot, buildFamilySnapshot, seedChildrenFromSnapshot } from "./usage/family-snapshot.js";
 import { useTurnDrill } from "./usage/turn-drill.js";
 import { useSessionBreaks } from "./usage/session-breaks.js";
 import { createBreakDragBridge } from "./usage/break-drag.js";
@@ -23,6 +24,7 @@ import { createStageWheelBridge } from "./usage/stage-wheel-bridge.js";
 import { usagePerfEnabled, usagePerfNow, usagePerfRecord, usagePerfFrames, usagePerfMark, usagePerfObserve } from "./usage/perf.js";
 import { playAtlasMorph } from "./usage/atlas-morph.js";
 import { PulseProgress } from "./pulse-progress.js";
+import { useLoadingFrame, SkeletonLine, LoadingStatus } from "./loading.js";
 
 const EMPTY_ARRAY_FOR_ANALYSIS = [];
 
@@ -114,25 +116,6 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			}
 			if (block === null) return null;
 			return { block, ratio: overlap / win.span, span: win.span, turnSpan: Math.max(1, block.end - block.start) };
-		}
-
-		/** Family/subagent turns overlap each other (a child turn usually sits
-		 *  inside its parent's turn window). Zoom focus therefore prefers the
-		 *  most exposed turn, and on equal overlap the narrower/more specific
-		 *  turn: zooming into a child's span must open that child, not the
-		 *  enclosing root turn. */
-		function curveZoomSpecificHit(turnBlocks, zoom, events) {
-			const win = curveZoomWindow(zoom, events);
-			if (win === null) return null;
-			let best = null;
-			for (const b of Array.isArray(turnBlocks) ? turnBlocks : []) {
-				if (b === null || typeof b !== "object" || !Number.isFinite(b.start) || !Number.isFinite(b.end)) continue;
-				const ov = Math.max(0, Math.min(win.to, b.end) - Math.max(win.from, b.start));
-				if (!(ov > 0)) continue;
-				const turnSpan = Math.max(1, b.end - b.start);
-				if (best === null || ov > best.overlap || (ov === best.overlap && turnSpan < best.turnSpan)) best = { block: b, overlap: ov, turnSpan };
-			}
-			return best === null ? null : { block: best.block, ratio: best.overlap / win.span, span: win.span, turnSpan: best.turnSpan };
 		}
 
 		/** Handoff window when wheel-out leaves the Step layer for the time
@@ -253,10 +236,41 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			return summary;
 		}
 
+		/** 用量页首载骨架的详情区：真实卡片组合的加载变体——同一个
+		 *  .dp_uvGrid > .dp_uvCard 外框、.dp_uvCardTitle 标题行与卡片内边距，
+		 *  图体交给 UsageDonut / UsageTypeBar / UsagePeakBar / UsageTreemap
+		 *  各自的 skeleton 模式，几何与真实页同源（真实卡结构变了骨架跟着变）。
+		 *  纯装饰，整组对辅助技术隐藏。 */
+		function usageSkeletonDetails() {
+			const skelTitle = jsx("div", { className: "dp_uvCardTitle dp_uvSkTitleRow", children: jsx(SkeletonLine, { className: "dp_uvSkCardTitle" }) });
+			return jsxs("div", { key: "details", className: "dp_uvDetails", "data-dp-detail": "overview", children: [
+				jsxs("div", { className: "dp_uvDetailsLayer", "aria-hidden": "true", children: [
+					jsxs("div", { className: "dp_uvGrid", children: [
+						jsxs("section", { className: "dp_uvCard", children: [
+							skelTitle,
+							jsx(UsageDonut, { skeleton: true }),
+						] }, "models"),
+						jsxs("section", { className: "dp_uvCard", children: [
+							skelTitle,
+							jsx(UsageTypeBar, { skeleton: true }),
+							skelTitle,
+							jsx(UsagePeakBar, { skeleton: true }),
+						] }, "types"),
+					] }, "grid"),
+					jsxs("section", { className: "dp_uvCard", children: [
+						skelTitle,
+						jsx("div", { className: "dp_uvCardSub dp_uvSkSubRow", children: jsx(SkeletonLine, { className: "dp_uvSkCardSub" }) }),
+						jsx(UsageTreemap, { skeleton: true }),
+					] }, "tree"),
+				] }),
+			] });
+		}
+
 		/** conversation.view entry: the per-session 「用量」 tab. Session-scoped,
-		 *  whole-lifecycle, with the 含子代理（N） toggle (manual, default 本会话)
-		 *  when the session has descendants. Three levels live behind that
-		 *  toggle: L1 the family treemap (one cell per session, all clickable),
+		 *  whole-lifecycle, 默认含子代理（family scope）；当前会话有后代时提供
+		 *  一个「仅看当前会话」可见开关（默认关）。Three levels live behind
+		 *  the family scope: L1 the family treemap (one cell per session, all
+		 *  clickable),
 		 *  L2 the chosen session's own turn treemap (its own /pulse/session
 		 *  payload, cached), L3 the existing single-turn analysis page over
 		 *  that session's data — crumbs and backs walk back up one level each.
@@ -269,8 +283,12 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			const [theme, setThemeUi] = useState(loadTheme);
 			useEffect(() => subscribeTheme(setThemeUi), []);
 			const [state] = useSessionPayload(sessionId, conversationKey);
+			// 首屏根数据的加载表现：延迟出现 + 最短停留。所有 early return 之前
+			// 调用，hook 顺序固定；根错误分支仍立即显示，不等这段门控。
+			const rootLoading = state.status === "loading";
+			const rootLoadingVisible = useLoadingFrame(rootLoading);
 			const settings = useSettings();
-			const [scope, setScope] = useState("self");
+			const [scope, setScope] = useState("family");
 			const fromDay = useMemo(() => {
 				if (state.status !== "ready" || state.data === null) return null;
 				const ev = Array.isArray(state.data.events) ? state.data.events : [];
@@ -278,11 +296,22 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				const c = state.data.header?.createdAt;
 				return Number.isFinite(c) ? localDay(c) : null;
 			}, [state.status, state.data]);
-			const familyState = useFamilyPayload(fromDay, scope === "family", conversationKey);
-			const familyData = familyState.data;
+			const familyState = useFamilyPayload(sessionId, fromDay, scope === "family", conversationKey);
+			// 「展示快照」与「新鲜度 TTL」分开：familyState.data 只在 TTL 内
+			// 直接可用；过期/未到时回退到最后完整家族快照（usage/family-snapshot.js，
+			// 键 = rootId|activityKey|fromDay|today）。TTL 只驱动后台校验刷新，
+			// 不决定屏幕上有没有东西；快照含全部已 settled 的后代条目（含失败
+			// 态），保证回访时能立即画出完整家族舞台。换会话/换活动签名/换
+			// 时间窗口都不命中，走正常加载。
+			const today = localDay(Date.now());
+			const snapshotKey = scope === "family" ? familySnapshotKey(sessionId, conversationKey, fromDay, today) : null;
+			const familySnapshot = snapshotKey === null ? null : readFamilySnapshot(snapshotKey);
+			const liveFamilyData = familyState.data;
 			const catalog = useCatalog();
-			const familyRecords = useMemo(() => (familyData === null ? [] : usageFamilyOf(familyData.sessions, sessionId)), [familyData, sessionId]);
-			const rootRecord = useMemo(() => (familyData === null ? null : (familyData.sessions ?? []).find((r) => r.id === sessionId) ?? null), [familyData, sessionId]);
+			// familyRecords：活动预取用的「真实」后代集合（只来自 live payload）；
+			// 展示派生（汇总/曲线/时间柱/树图）统一用 displayRecords——快照展示
+			// 期保持快照自己的后代集合，绝不冒充部分家族视图。
+			const familyRecords = useMemo(() => (liveFamilyData === null ? [] : usageFamilyOf(liveFamilyData.sessions, sessionId)), [liveFamilyData, sessionId]);
 			const [subagentView, setSubagentView] = useState(false);
 			const [subagentZoom, setSubagentZoom] = useState(null);
 			const [familyZoom, setFamilyZoom] = useState(null);
@@ -306,26 +335,62 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			const pendingFamilyTurnRef = useRef(null);
 			const pendingFamilyTurnRectRef = useRef(null);
 			const pendingFamilySessionRectRef = useRef(null);
-			// The resets stay separate effects, exactly as they always were:
-			// folding setScope("self") into the [sessionId, scope] reset let it
-			// cancel… (and 默认本会话 is user-confirmed: no auto-family switch).
+			// The resets stay separate effects, exactly as they always were.
+			// 默认 scope 是含子代理（family）：切会话回到默认；scope 不进
+			// localStorage / snapshot，跨会话不记忆。这里【不】调
+			// familyState.reset()：reset 会把新 session 可能命中 TTL 缓存的
+			// ready 状态打成 idle，TTL 过期后 hook deps 未变就不会重新请求，
+			// 页面卡死在预览。cacheKey 含 rootId，换会话后 hook 的 current
+			// 自然是 idle，无需外部 reset。
 			// 两侧的下钻状态（root：drillKey/curveZoom/lastTurnKey/滚动记忆；
 			// family：familyDrillKey/famZoom/L2 滚动记忆）已各自收进
 			// useTurnDrill 实例，复位也随 resetKey=[sessionId, scope] 走 hook
 			// 自己的 effect；这里只剩与下钻不同生命周期的 scope / family 会话
 			// 选择 / childData。
 			useEffect(() => {
-				setScope("self");
+				setScope("family");
 				setFamilySessionId(null);
 				setChildData(null);
 				childCacheRef.current.clear();
-				familyState.reset();
 			}, [sessionId]);
 			useEffect(() => { setFamilySessionId(null); setChildData(null); setSubagentView(false); setSubagentZoom(null); setFamilyZoom(null); setFamilyTreeMode("session"); setTimeFocusDay(null); }, [sessionId, scope]);
-			const familyActivityTick = useFamilyActivity(familyRecords, sessionId, childCacheRef, conversationKey);
+			// 子代理明细预取只在含子代理 scope 下启动（仅看当前会话时不为
+			// 子代理发 /pulse/session）；activityRetryNonce 是显式重试把手，
+			// 失败条目只在 nonce 变化时重新请求。effect 天然在 L2 渲染
+			// commit 后触发，家族汇总不再被整页 loading 挡住。
+			const [activityRetryNonce, setActivityRetryNonce] = useState(0);
+			const familyActivityTick = useFamilyActivity(familyRecords, sessionId, childCacheRef, conversationKey, scope === "family", activityRetryNonce);
+			const retryFamilyActivity = () => {
+				usagePerfMark("family-activity:retry");
+				setActivityRetryNonce((v) => v + 1);
+			};
+			// 交付①：render 期、pending 判定与家族 memo 之前，把共享
+			// sessionPayloadCache 里当前后代的 payload 同步种进 childCacheRef。
+			// 纯内存命中时第一帧即非 pending（不出现「重挂先骨架再折线」）；
+			// 真正缺失项仍由 useFamilyActivity 在 effect 里照旧请求并推进 tick。
+			seedChildCacheFromSession(familyRecords, sessionId, conversationKey, childCacheRef);
+			// 展示选择（交付②核心）：live 家族的后代明细全部 settled（或确认
+			// 无后代）才切到 live。同 key 快照存在而 live 未齐（后台 TTL 刷新
+			// 刚回来、新后代 payload 还在补）时继续显示快照的 familyData/
+			// displayRecords——旧完整家族图绝不被骨架替换；live 一旦完整本帧
+			// 立即原子切换，不延迟。live 未齐且无快照 = 冷加载，显示 live 家族
+			// 汇总预览 + family pending 骨架（与既有行为一致）。
+			const liveFamilySettled = liveFamilyData === null ? false
+				: (familyRecords.length === 0 ? true : familyRecords.every((rec) => {
+					const entry = childCacheRef.current.get(rec?.id);
+					return entry !== undefined && entry.activityKey === conversationKey
+						&& (entry.status === "ok" || entry.status === "error");
+				}));
+			const fromSnapshot = familySnapshot !== null && !liveFamilySettled;
+			const familyData = fromSnapshot ? familySnapshot.familyData : liveFamilyData;
+			const displayRecords = useMemo(() => (familyData === null ? [] : usageFamilyOf(familyData.sessions, sessionId)), [familyData, sessionId]);
+			const rootRecord = useMemo(() => (familyData === null ? null : (familyData.sessions ?? []).find((r) => r.id === sessionId) ?? null), [familyData, sessionId]);
+			// 快照展示期把快照里的后代条目种进 childCacheRef（不覆盖
+			// 本地条目，保留 error/retry 语义），汇总/曲线第一帧即可画完整家族。
+			if (fromSnapshot) seedChildrenFromSnapshot(displayRecords, familySnapshot.children, conversationKey, childCacheRef.current);
 			const familyActivityPoints = useMemo(() => {
 				const out = [];
-				for (const rec of familyRecords) {
+				for (const rec of displayRecords) {
 					const hit = childCacheRef.current.get(rec?.id);
 					const data = hit?.status === "ok" ? hit.data : null;
 					if (data === null || data === undefined) continue;
@@ -339,15 +404,35 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					}
 				}
 				return out;
-			}, [familyRecords, familyActivityTick]);
-			const subagentCurve = useMemo(() => subagentCurveDataset(familyRecords, childCacheRef.current), [familyRecords, familyActivityTick]);
-			const useFamily = scope === "family" && familyRecords.length > 0;
+			}, [displayRecords, familyActivityTick]);
+			const subagentCurve = useMemo(() => subagentCurveDataset(displayRecords, childCacheRef.current), [displayRecords, familyActivityTick]);
+			const useFamily = scope === "family" && displayRecords.length > 0;
+			// 子代理明细就绪度：每个后代在当前 conversationKey 下 settled
+			// （ok 或 error）才算数。还有未 settled 的就视为明细 pending——
+			// 此时不渲染任何只含根会话/部分子代理的家族曲线、时间柱、按
+			// 回合家族树或子代理视图（绝不冒充完整家族视图）。
+			const childDetailPending = useFamily && familyRecords.some((rec) => {
+				const entry = childCacheRef.current.get(rec?.id);
+				return entry === undefined || entry.activityKey !== conversationKey || (entry.status !== "ok" && entry.status !== "error");
+			});
+			const childDetailPendingShown = useFamily && displayRecords.some((rec) => {
+				const entry = childCacheRef.current.get(rec?.id);
+				return entry === undefined || entry.activityKey !== conversationKey || (entry.status !== "ok" && entry.status !== "error");
+			});
+			const childDetailFailedCount = useFamily && !childDetailPendingShown
+				? displayRecords.reduce((n, rec) => {
+					const entry = childCacheRef.current.get(rec?.id);
+					return n + (entry !== undefined && entry.activityKey === conversationKey && entry.status === "error" ? 1 : 0);
+				}, 0)
+				: 0;
 			// 依赖写 state 对象会每 render 都换引用（useSessionPayload 每次返回新的
 			// 包装对象）：familyCurve 随之换新 → SessionDetail 的 [preloaded] effect
 			// 每次把 familyZoom 重置为 null，含子代理下滚轮就永远落不了地。只依赖
 			// 解构出的稳定字段 state.status / state.data。
 			const familyCurve = useMemo(() => {
-				if (!useFamily || state.status !== "ready" || state.data === null) return null;
+				// 明细 pending 时家族合并曲线只含根会话事件——返回 null，
+				// 让上层渲染明细加载占位而不是一根「假家族」曲线。
+				if (!useFamily || childDetailPendingShown || state.status !== "ready" || state.data === null) return null;
 				const rootEvents = Array.isArray(state.data.events) ? state.data.events : [];
 				const rootRawTurns = Array.isArray(state.data.turns) ? state.data.turns : [];
 				const rootBlocks = usageTurnBlocks(rootEvents, rootRawTurns);
@@ -356,8 +441,8 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				// 消息文本的发送者名（如 wp3c）按家族记录 label/title 认领成 SubN。
 				const roleForName = (name) => {
 					const needle = String(name).toLowerCase();
-					for (let ri = 0; ri < familyRecords.length; ri += 1) {
-						const rec = familyRecords[ri];
+					for (let ri = 0; ri < displayRecords.length; ri += 1) {
+						const rec = displayRecords[ri];
 						const hay = `${rec?.label ?? ""} ${rec?.title ?? ""}`.toLowerCase();
 						if (hay.includes(needle)) return `Sub${ri + 1}`;
 					}
@@ -377,8 +462,8 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				const turnDetails = [...(Array.isArray(state.data.turnDetails) ? state.data.turnDetails : []), ...(subagentCurve === null ? [] : subagentCurve.turnDetails)];
 				const aux = [...(Array.isArray(state.data.aux) ? state.data.aux : []), ...(subagentCurve === null ? [] : subagentCurve.aux)];
 				return { id: "__family_curve__", events, turns, turnDetails, aux };
-			}, [useFamily, state.status, state.data, subagentCurve, familyRecords, sessionId, t]);
-			const subagentOn = subagentView && subagentCurve !== null && familyRecords.length > 0;
+			}, [useFamily, childDetailPendingShown, state.status, state.data, subagentCurve, displayRecords, sessionId, t]);
+			const subagentOn = subagentView && subagentCurve !== null && displayRecords.length > 0 && !childDetailPendingShown;
 			// 跨日小时柱必须来自完整事件流（聚合层的 hoursByDay 只保留最近
 			// 3 天）；这里和当前曲线使用同一份事件范围：本会话 = 根 payload，
 			// 含子代理 = 家族合并曲线，子代理视图 = 仅后代合并曲线。
@@ -401,15 +486,35 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			if (stageWheelRef.current === null) stageWheelRef.current = createStageWheelBridge();
 			const stageWheelBridge = stageWheelRef.current;
 			const rootExitGuardRef = useRef(null);
-			const familyExitGuardRef = useRef(null);
+			// 进入用量页（挂载）以及同一页面切到另一个 sessionId 时，把宿主
+			// 共享滚动容器一次性置顶：useLayoutEffect 尽量在绘制前完成；容器
+			// 不存在（tests / 宿主未渲染该属性）时安全 no-op。页面内的下钻、
+			// 展开、返回不经过这里，不影响滚动记忆/overlay 恢复。
+			const usageRootRef = useRef(null);
+			useLayoutEffect(() => {
+				try {
+					if (typeof document === "undefined") return;
+					// 优先从自己所在的根节点向上找宿主共享滚动容器（多滚动容器
+					// 时避免取错）；ref 尚未挂上或找不到时退回全局查询，仍没有
+					// （tests / 宿主未渲染该属性）则安全 no-op。根骨架与稳定页
+					// 根 div 都挂着同一 ref，骨架→稳定页切换时 ref 随新节点更新。
+					const rootEl = usageRootRef.current;
+					const scroller = rootEl !== null && rootEl !== undefined && typeof rootEl.closest === "function"
+						? rootEl.closest("[data-conversation-scroll]")
+						: null;
+					const hit = scroller !== null && scroller !== undefined ? scroller : document.querySelector("[data-conversation-scroll]");
+					if (hit !== null && hit !== undefined) hit.scrollTop = 0;
+				} catch { /* 容器缺失：安全 no-op */ }
+			}, [sessionId]);
 			const pricing = useMemo(() => settings?.pricing ?? [], [settings]);
 			const fx = useMemo(() => settings?.fx ?? {}, [settings]);
 			const monthly = useMemo(() => settings?.monthly ?? [], [settings]);
 			const costEnabled = settings === null || settings.costEnabled !== false;
-			// 首屏只靠当前会话自己的 /pulse/session 数据算摘要；/pulse/stats 的
-			// 家族记录只在点「含子代理」后才拿，没到之前不阻塞当前会话。
+			// 首屏只靠当前会话自己的 /pulse/session 数据算摘要；/pulse/stats
+			// 的家族记录未就绪时先渲染这份「本会话预览」，家族 L2 汇总到了
+			// 再原位接管 KPI/费用/模型构成。
 			const currentSummary = useMemo(() => (state.status === "ready" ? usageSummaryFromPayload(state.data, pricing) : null), [state.status, state.data, pricing]);
-			const familySummary = useMemo(() => (rootRecord === null ? null : usageFamilySummary([rootRecord, ...familyRecords])), [rootRecord, familyRecords]);
+			const familySummary = useMemo(() => (rootRecord === null ? null : usageFamilySummary([rootRecord, ...displayRecords])), [rootRecord, displayRecords]);
 			const summary = useFamily ? familySummary : currentSummary;
 			const cost = useMemo(() => (summary === null ? null : costOf(summary.models, pricing, fx, monthly)), [summary, pricing, fx, monthly]);
 			const accentMap = useMemo(() => modelAccentMap(summary === null ? [] : summary.models, settings?.modelColors ?? {}, { bw: theme === "bw" }), [summary, settings, theme]);
@@ -432,14 +537,14 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					}
 				};
 				add(state.data, sessionId, t("usageScopeSelf"));
-				for (const rec of familyRecords) {
+				for (const rec of displayRecords) {
 					const hit = childCacheRef.current.get(rec?.id);
 					if (hit !== undefined && hit.status === "ok" && hit.data !== null && hit.data !== undefined) {
 						add(hit.data, rec.id, rec.label ?? rec.title ?? String(rec.id).slice(-8));
 					}
 				}
 				return all.sort((a, b) => b.total - a.total);
-			}, [useFamily, state.status, state.data, familyRecords, familyActivityTick, sessionId, t]);
+			}, [useFamily, state.status, state.data, displayRecords, familyActivityTick, sessionId, t]);
 			const familyTurnItems = useMemo(() => (summary === null ? [] : familyTurnBlocks.slice(0, 12).map((b, i) => {
 				const pct = summary.total > 0 ? Math.round((b.total / summary.total) * 1000) / 10 : 0;
 				const turnName = fill(t("usageTurnN"), { n: b.index });
@@ -463,7 +568,7 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			const famTotalAll = famTurnBlocks.reduce((s, b) => s + b.total, 0);
 			const famSortedBlocks = useMemo(() => [...famTurnBlocks].sort((a, b) => b.total - a.total), [famTurnBlocks]);
 			const famRestBlocks = useMemo(() => famSortedBlocks.slice(12), [famSortedBlocks]);
-			const famRecs = useMemo(() => (rootRecord === null ? [] : [rootRecord, ...familyRecords]), [rootRecord, familyRecords]);
+			const famRecs = useMemo(() => (rootRecord === null ? [] : [rootRecord, ...displayRecords]), [rootRecord, displayRecords]);
 			// family（含子代理 scope 的 L2/L3）的下钻层：数据全是所选子会话
 			// 自己的 turnBlocks。lastTurnKey 这层没人消费（家族树图高亮只用
 			// 选中键），与现状一致。
@@ -611,33 +716,9 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					rootDrill.focusTurn(hit.block);
 				}
 			}, [rootDrill.zoom, rootDrill.turnKey, useFamily, subagentView, state, turnBlocks, timeFocusDay, timeGroups]);
-			// 含子代理总览 / 子代理合并视图的同一套「滚轮命中回合 → Step」：
-			// 不再依赖泳道活跃（深度放大后没有重叠，lane 计划会关闭），与根
-			// 会话共用相同的 0.8 重叠率与 0.98/1.18 阈值。
-			useEffect(() => {
-				if (!useFamily || familySessionId !== null || state.status !== "ready" || state.data?.id !== sessionId) return;
-				const curve = subagentOn ? subagentCurve : familyCurve;
-				const zoomNow = subagentOn ? subagentZoom : familyZoom;
-				if (curve === null || zoomNow === null || zoomNow === undefined) return;
-				if (familyExitGuardRef.current !== null) {
-					if (sameZoomWindow(zoomNow, familyExitGuardRef.current)) return;
-					familyExitGuardRef.current = null;
-				}
-				if (timeFocusDay !== null) {
-					const focusedDay = timeGroups.find((g) => g.day === timeFocusDay);
-					if (focusedDay !== undefined && zoomNow.from === focusedDay.from && zoomNow.to === focusedDay.to) return;
-				}
-				const ev = Array.isArray(curve.events) ? curve.events : [];
-				const win = curveZoomWindow(zoomNow, ev);
-				if (win === null) return;
-				const turns = (Array.isArray(curve.turns) ? curve.turns : []).filter((tr) => tr !== null && typeof tr === "object" && Number.isFinite(tr.start) && Number(tr.total) > 0);
-				const hit = curveZoomSpecificHit(turns, zoomNow, ev);
-				if (hit === null || hit.ratio < 0.8 || curveZoomThreshold(win.span, hit.turnSpan, false) !== "enter") return;
-				const tr = hit.block;
-				const index = Number.isFinite(tr.__blockIndex) ? tr.__blockIndex : tr.index;
-				if (!Number.isFinite(index) || tr.__sessionId === undefined || tr.__sessionId === null) return;
-				openFamilyTurnBlock({ ...tr, index }, null);
-			}, [useFamily, familySessionId, subagentOn, familyZoom, subagentZoom, familyCurve, subagentCurve, state.status, state.data, sessionId, timeFocusDay, timeGroups]);
+			// family 父层/子代理合并视图不再「滚轮命中回合 → 自动进 Step」：
+			// 多泳道成立时滚轮只缩放，要进某回合的 Step 必须点那条泳道带；
+			// 缩小只回到更宽视窗/总览。
 			// 含子代理 L3 的「滚轮拉远 → 退出该回合」与 root 侧同一套阈值
 			// （放大到 98% 进回合、拉远超过 118% 出回合）。历史实现只给了
 			// root 侧这个 effect；family L3 的曲线绑的是子会话 payload，
@@ -724,34 +805,130 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				if (on) rootDrill.setZoom(null);
 				usagePerfFrames("subagentView:change", String(on));
 			};
-			const familyPending = scope === "family" && familyData === null;
+			// 含子代理视图：payload 标记部分会话读取失败时显示非阻塞提示条。
+			// 仅 family scope 且 familyData 存在且 degraded 时出现；self 视图与
+			// 健康 payload 不渲染。计算提前到早返回分支之前，主渲染与下面的
+			// 无用量早返回分支共用同一条件（两分支互斥，不会重复 key）。
+			const familyDegraded = scope === "family" && familyData !== null
+				&& (familyData.degraded === true || Number(familyData.unreadableSessions) > 0);
+			const familyMissing = (() => {
+				const n = Number(familyData?.unreadableSessions);
+				return Number.isFinite(n) && n >= 1 ? n : 1;
+			})();
+			// 家族 payload 未就绪（根数据已可看）时：非阻塞提示条 + 本会话
+			// 预览，不整页 loading；失败时提示条带重试（familyState.reload）。
+			// 与 familyDegraded / 明细失败提示互斥：familyData 为 null 时
+			// degraded 恒 false，明细提示要求 familyRecords 非空。
+			// 展示快照时后台校验刷新不打扰（无 banner）；失败时仍给非阻塞
+			// 告警 + 重试，绝不把失败悄悄当作新数据。
+			const familyPreviewPending = scope === "family" && liveFamilyData === null && familyState.status !== "error" && !fromSnapshot;
+			// 展示快照时后台校验失败仍要非阻塞告警 + 重试（不能悄悄当新数据）；
+			// familyState.status==="error" 只在家族 payload 读取失败时出现。
+			const familyPreviewFailed = scope === "family" && familyState.status === "error";
+			const familyPreviewBanner = (familyPreviewPending || familyPreviewFailed) ? jsxs("div", {
+				key: "familyPreview", role: "status",
+				className: familyPreviewFailed ? "dp_uvNotice dp_uvNoticeErr" : "dp_uvNotice",
+				children: [
+					jsx("span", { children: familyPreviewFailed ? fill(t("usageFamilyPreviewFailed"), { err: familyState.error }) : t("usageFamilyPreviewLoading") }),
+					familyPreviewPending && jsx(PulseProgress, { t, compact: true, progress: familyState.progress }),
+					familyPreviewFailed && jsx(Btn, { variant: "ghost", size: "sm", onClick: familyState.reload, children: t("usageFamRetry") }),
+				],
+			}, "familyPreview") : null;
+			// 子代理明细部分失败：页面继续用已成功成员渲染，但必须以非阻塞
+			// 告警 + 重试说明图表不完整，不能当作完整家族视图无警告。
+			const familyDetailFailedBanner = useFamily && !childDetailPendingShown && childDetailFailedCount > 0
+				? jsxs("div", { key: "familyDetailFailed", className: "dp_uvNotice dp_uvNoticeErr", role: "status", children: [
+					jsx("span", { children: fill(t("usageFamilyDetailFailed"), { n: childDetailFailedCount }) }),
+					jsx(Btn, { variant: "ghost", size: "sm", onClick: retryFamilyActivity, children: t("usageFamRetry") }),
+				] }, "familyDetailFailed")
+				: null;
+			// 方案 A 统一舞台生命周期：默认 family scope 下，家族汇总未到
+			// （无快照）或后代明细 pending 时，family-parent 舞台从首帧起就
+			// pending=true 且 preloaded 为空——绝不先画根预览折线。家族汇总
+			// 失败且无快照时错误立即显示（banner + 根预览兜底），不套骨架；
+			// 有完整快照时直接显示快照（种子后 shown-pending 为 false），后台
+			// 按既有 30s TTL 校验刷新，新后代集合未齐前继续显示旧完整快照。
+			// 明细 pending 期间主图卡不消失、不换组件：同一个 UsageStageCard
+			// （同 key / 同 sceneKey / 同高度结构），等齐后同一 SessionDetail
+			// 实例 pending:false 用真实 familyCurve 原地接管。
+			const familyErrorNoSnapshot = scope === "family" && familyState.status === "error" && familyData === null;
+			const familyStagePending = scope === "family" && !familyErrorNoSnapshot
+				&& (familyData === null || (useFamily && childDetailPendingShown));
+			// 共享加载门控（useLoadingFrame）：延迟期内用隐藏壳占位保持高度，
+			// 不露根预览折线也不露可见骨架；骨架一旦出现至少停留
+			// LOADING_MIN_VISIBLE_MS——数据提前到齐也 hold 到门控释放，再让
+			// 同一实例以真实数据原地 morph。所有 hook 均在早期 return 之前。
+			const familyGateVisible = useLoadingFrame(familyStagePending);
+			const familyHold = familyStagePending || familyGateVisible;
+			const familyDelayHidden = familyStagePending && !familyGateVisible;
+			// 交付②：真实（非快照）家族数据 + 全部后代 settled 时记录最后
+			// 完整快照，供下次回访（重挂 / 切页签回来）立即画出完整家族舞台。
+			useEffect(() => {
+				if (scope !== "family" || snapshotKey === null || !useFamily || childDetailPending || liveFamilyData === null || fromSnapshot) return;
+				const snap = buildFamilySnapshot(displayRecords, childCacheRef.current, conversationKey);
+				if (snap !== null) writeFamilySnapshot(snapshotKey, { familyData: liveFamilyData, ...snap });
+			}, [scope, snapshotKey, useFamily, childDetailPending, liveFamilyData, displayRecords, conversationKey, familyActivityTick]);
 			const usageHead = jsxs("div", { key: "head", className: "dp_uvHead", children: [
 				jsx("span", { className: "dp_uvTitle", children: t("usageTitle") }),
-				jsx(Seg, {
-					id: "dp-uv-scope", value: scope, label: t("usageScopeLabel"), onChange: changeScope,
-					options: [
-						{ value: "self", label: t("usageScopeSelf") },
-						{ value: "family", label: familyRecords.length > 0 ? fill(t("usageScopeFamily"), { n: familyRecords.length }) : t("usageScopeFamilyPlain") },
-					],
-				}),
+				// 「仅看当前会话（不含子代理）」开关：只在已确认当前会话有
+				// 子代理（familyRecords 非空）时显示，默认关（scope=family）。
+				// 原生 checkbox 复用 dp_setSwitchBox 视觉；可见文字只出现一
+				// 次、键盘可达。切回 family 时 TTL 内的 familyData 仍可直接
+				// 使用，开关不会闪没。
+				displayRecords.length > 0 && jsxs("label", { className: "dp_uvScopeSwitch", children: [
+					jsx("input", {
+						type: "checkbox", className: "dp_setSwitchBox", checked: scope === "self",
+						onChange: (e) => changeScope(e.target.checked ? "self" : "family"),
+					}),
+					jsx("span", { children: t("usageOnlySelf") }),
+				] }, "onlySelf"),
 			] }, "head");
 
-			if (state.status === "loading") {
-				return jsxs("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: [
-					usageHead,
-					jsx(UsageLoading, { t, progress: state.progress }, "loading"),
-				] });
-			}
 			if (state.status === "error") {
 				return jsx("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: jsx(UsageError, { t, error: state.error }) });
 			}
-			if (familyPending) {
-				return jsxs("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: [
-					usageHead,
-					familyState.status === "error"
-						? jsx("div", { className: "dp_uvErr", role: "alert", children: fill(t("usageFamilyLoadFailed"), { err: familyState.error }) }, "familyError")
-						: jsx(UsageLoading, { t, label: t("usageFamilyLoading"), hint: t("usageFamilyLoadingHint"), progress: familyState.progress }, "loading"),
-				] });
+			if (rootLoading || rootLoadingVisible) {
+				// 首屏页面骨架：与主返回同构。根 div 类型相同，usageHead / kpis /
+				// curve / analysis / details 的键位一致；其中 "curve" 的 UsageStageCard
+				// 保持同一 key、mode 与 sceneKey，chart 传同一个 SessionDetail
+				// 组件类型、key "root"。加载期（含 delay 内隐藏时）就挂载 pending
+				// 图表，根数据就绪后在同一实例上从 pending→ready 起曲线 morph，
+				// 不另挂载新 Canvas。stats 横幅槽位首载时不显示，只用空位对齐 key。
+				const rootOverviewSceneKey = ["overview", sessionId, scope, "aggregate", "root", "no-root-turn", "no-fam-turn"].join("|");
+				const skelPlotHead = jsx("div", { className: "dp_uvPlotHead dp_uvSkPlotHead", "aria-hidden": "true", children: [
+					jsx(SkeletonLine, { className: "dp_uvSkPlotLead" }),
+					jsx(SkeletonLine, { className: "dp_uvSkPlotAction" }),
+				] }, "stagePlotHead");
+				// 与主路径 family 舞台同一个 key 与元素位置：根页骨架 → 真实
+				// 家族曲线是同一个 SessionDetail 实例连续（scope=self 仍用 "root"）。
+				const skelChart = jsx(SessionDetail, { sessionId, t, pending: true, chrome: "plot" }, scope === "family" ? "family-parent" : "root");
+				const skelStage = jsx(UsageStageCard, {
+					title: jsx(SkeletonLine, { className: "dp_uvSkStageTitle" }),
+					subtitle: jsx(SkeletonLine, { className: "dp_uvSkStageSub" }),
+					bars: jsx(UsageTimeBarsSkeleton, {}),
+					plotHead: skelPlotHead, chart: skelChart, mode: "overview",
+					sceneKey: rootOverviewSceneKey, ariaHidden: true,
+				}, "curve");
+				return jsxs("div", {
+					ref: usageRootRef,
+					className: rootLoadingVisible ? "dp_themeScope dp_uv" : "dp_themeScope dp_uv dp_skHidden",
+					"data-dp-theme": theme, "data-dp-skeleton": "page",
+					"aria-busy": "true", "aria-hidden": rootLoadingVisible ? undefined : "true",
+					children: [
+						usageHead,
+						null, false, null,
+						jsx(UsageKpiStrip, { skeleton: true }, "kpis"),
+						skelStage,
+						// 安静位置：唯一的加载状态行（真实进度，没有总量就是不确定轨道）。
+						// 分析区用真实 SessionAnalysisFooter 的 skeleton 模式：同一套
+						// chrome/提示行/分段表框架，status 是唯一可读的加载状态。
+						jsx("div", { key: "analysis", className: "dp_sessDetail dp_uvAnalysis", "data-dp-analysis": "session", children: jsx(SessionAnalysisFooter, {
+							skeleton: true, t,
+							status: jsx(LoadingStatus, { t, label: t("usageRootLoading"), progress: state.progress }),
+						}) }),
+						usageSkeletonDetails(),
+					],
+				});
 			}
 			if (summary === null) {
 				return jsxs("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: [
@@ -760,7 +937,14 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				] });
 			}
 			if (summary.total <= 0 && summary.turns === 0) {
-				return jsx("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: jsx(UsageNoData, { t }) });
+				// 无可见用量但 family payload 标记部分失败时，提示条仍要在
+				// 「无数据」页出现（root 完整性门已过，只是读数全为 0）。
+				return jsxs("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, children: [
+					usageHead,
+					familyPreviewBanner,
+					familyDegraded && jsx("div", { className: "dp_uvWarn", role: "status", children: fill(t("usageFamilyPartial"), { n: familyMissing }) }, "familyPartial"),
+					jsx(UsageNoData, { t }),
+				] });
 			}
 			const hit = cacheHitRateOf(summary.tokens);
 			const allMonthly = summary.models.length > 0 && summary.models.every((m) => monthly.includes(m.provider));
@@ -942,9 +1126,14 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					stageZoomHint = null;
 					stageHighlight = null;
 					stageActivityExtra = familyActivityPoints;
-					stageSubagentView = subagentOn;
-					stageSubagentReady = subagentCurve !== null;
-					stageSubagentCount = familyRecords.length;
+					// pending 时 subagentOn 被强制为 false（不能展示部分数据），
+					// 但用户已经选中的「子代理视图」意图要继续显示为激活态，
+					// 数据到达后同一开关不会从关变开地跳一下。
+					stageSubagentView = subagentOn || (childDetailPendingShown && subagentView);
+					// pending 期间子代理视图开关保持原位但禁用（数据不全时不能
+					// 切到只含部分后代的合并曲线）；settled 后原位恢复。
+					stageSubagentReady = subagentCurve !== null && !childDetailPendingShown;
+					stageSubagentCount = displayRecords.length;
 					stageOnSubagentViewChange = overviewBody ? changeSubagentView : null;
 					stageLaneMode = true;
 				}
@@ -952,7 +1141,13 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 			if (!useFamily && drillBlock !== null) stageOnZoomReset = rootDrill.leave;
 
 			let stageBars;
-			if (stageUseChild) {
+			if (familyHold) {
+				// 明细 pending 时时间柱显示完整骨架：约 3 个日分组 × 24 根确定性
+				// 高度的浅色占位柱 + 日标题/刻度/基线占位；纯视觉 aria-hidden、
+				// 无选择/聚焦回调或假数值。外层沿用真实 `.dp_uvBars(.dp_uvBarsGrouped)`
+				// 的舞台高度约束，就绪后恢复下面真实分支。
+				stageBars = jsx(UsageTimeBarsSkeleton, {});
+			} else if (stageUseChild) {
 				// 选中子会话后，时间柱只读展示该会话自己的时间段；缩放交给
 				// 曲线，避免点击柱时误改上层家族的 famZoom。
 				stageBars = jsx(UsageTimeBars, { groups: stageTimeGroups, focusDay: null, onFocusDayChange: null, t, onSelect: null, onSelectDay: null });
@@ -970,13 +1165,23 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					onSelectDay: interactive ? selectTimeDayRange : null,
 				});
 			}
-			const stageSubtitle = useFamily && stageUseChild
-				? stageTimeMode
-				: subagentOn ? fill(t("usageSubagentViewN"), { n: familyRecords.length }) : timeMode;
+			// pending 时真实 events 还没到，由空数据算出的 timeMode 会先说「按小时」、
+			// 就绪后再变成「按天 · 按小时」，看起来不像同一张图。明细加载期间用
+			// 不撒谎的短骨架条占住副标题位（真实分组模式未知时不冒充），标题行
+			// 高度不变；数据到达后原位恢复真实模式文案。
+			const stageSubtitle = familyHold
+				? jsx("span", { className: "dp_uvStageSubSkel", "aria-hidden": "true" })
+				: useFamily && stageUseChild
+					? stageTimeMode
+					: stageSubagentView ? fill(t("usageSubagentViewN"), { n: displayRecords.length }) : timeMode;
 			// 根会话总览↔回合的 key 不变，保证是同一个 SessionDetail 实例；
 			// 换到另一个子会话的 payload 时换 key，让初始 state 直接取新数据，
 			// 不出现「KPI/时间柱已是子会话、曲线还画着上一份」的过渡帧。
-			const stageChartKey = !useFamily ? "root" : stageUseChild ? `family-child:${familySessionId}` : "family-parent";
+			// family scope 从首帧（根页骨架）到稳定页都固定 "family-parent"：
+			// 根页骨架 → family pending → 真实家族曲线（或确认零后代后的本
+			// 会话曲线）是同一个 SessionDetail 实例连续；选中子会话换 key
+			// （换 payload 不串场）；scope=self 仍用原来的 "root" 逻辑。
+			const stageChartKey = scope !== "family" ? "root" : stageUseChild ? `family-child:${familySessionId}` : "family-parent";
 			const turnLayer = drillBlock !== null || famTurnLevel;
 			const turnBlock = drillBlock !== null ? drillBlock : famBlock;
 			const turnDetail = drillBlock !== null ? drillDetail : famDetail;
@@ -996,7 +1201,6 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 					: (familyCurve === null ? [] : familyCurve.events);
 				const handoff = curveExitWindow(famBlock, overviewEvents, 1.08);
 				if (handoff === null) { backToFamilyOverview(); return; }
-				familyExitGuardRef.current = handoff;
 				setFamilySessionId(null);
 				setChildData(null);
 				famDrill.reset();
@@ -1027,7 +1231,7 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				sessionId: stageSessionId, pricing, fx, monthly, costEnabled, auxShape: null, catalog, names, t,
 				zoom: stageZoom, onZoomChange: stageOnZoomChange, onZoomReset: stageOnZoomReset,
 				onTurnDrill: stageOnTurnDrill, zoomHint: stageZoomHint, highlightTurn: stageHighlight,
-				preloaded: stagePreloaded, activityExtra: stageActivityExtra,
+				preloaded: familyHold ? null : stagePreloaded, pending: familyHold, activityExtra: stageActivityExtra,
 				subagentView: stageSubagentView, subagentReady: stageSubagentReady, subagentCount: stageSubagentCount,
 				onSubagentViewChange: stageOnSubagentViewChange, laneMode: stageLaneMode,
 				breaks: breakAnalysis.breaks, breakArmed: breakAnalysis.breakArmed,
@@ -1037,44 +1241,59 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 				wheelBridge: stageWheelBridge,
 			}, stageChartKey);
 			const stagePlotHead = jsx(SessionPlotHead, {
-				data: stagePreloaded ?? null, events: stageEvents,
-				turns: Array.isArray(stagePreloaded?.turns) ? stagePreloaded.turns : EMPTY_ARRAY_FOR_ANALYSIS, activityExtra: stageActivityExtra,
+				data: familyHold ? null : (stagePreloaded ?? null), events: familyHold ? EMPTY_ARRAY_FOR_ANALYSIS : stageEvents,
+				turns: (!familyHold && Array.isArray(stagePreloaded?.turns)) ? stagePreloaded.turns : EMPTY_ARRAY_FOR_ANALYSIS, activityExtra: stageActivityExtra,
 				breaks: breakAnalysis.breaks, breakArmed: breakAnalysis.breakArmed, onBreakArmToggle: breakAnalysis.armBreak,
 				hideIdle, onToggleHideIdle: () => setHideIdle((v) => !v),
 				t, pricing, fx, monthly, costEnabled, auxShape: null,
 				subagentView: stageSubagentView, subagentReady: stageSubagentReady, subagentCount: stageSubagentCount,
 				onSubagentViewChange: stageOnSubagentViewChange,
-				breakDragBridge,
+				breakDragBridge, pending: familyHold,
 			}, "stagePlotHead");
 			const stageAnalysis = jsx(SessionAnalysisFooter, {
-				data: stagePreloaded ?? null, events: stageEvents,
-				turns: Array.isArray(stagePreloaded?.turns) ? stagePreloaded.turns : EMPTY_ARRAY_FOR_ANALYSIS, activityExtra: stageActivityExtra,
+				data: familyHold ? null : (stagePreloaded ?? null), events: familyHold ? EMPTY_ARRAY_FOR_ANALYSIS : stageEvents,
+				turns: (!familyHold && Array.isArray(stagePreloaded?.turns)) ? stagePreloaded.turns : EMPTY_ARRAY_FOR_ANALYSIS, activityExtra: stageActivityExtra,
 				breaks: breakAnalysis.breaks, onBreakRemove: breakAnalysis.removeBreak,
 				t, pricing, fx, monthly, costEnabled, catalog, names,
-				zoom: stageZoom,
+				// pending 时没有真实时间轴：不把受控 zoom 交给分析区，避免
+				// 空数据下算出假的时间区间标签。数据到达后原位恢复。
+				zoom: familyHold ? null : stageZoom,
 				onZoomReset: typeof stageOnZoomReset === "function" ? stageOnZoomReset : () => { if (typeof stageOnZoomChange === "function") stageOnZoomChange(null); },
 			}, "stageAnalysis");
 
 			const detailMode = drillBlock !== null ? "turn" : famTurnLevel ? "family-turn" : famSessLevel ? "family-session" : "overview";
+			// 场景键里的子代理维度取「用户意图」而不是 subagentOn：明细
+			// pending 时 subagentOn 被强制为 false，若拿它拼键会在同一张
+			// 家族父层卡 pending→ready 的瞬间从 aggregate 翻成 subagent，
+			// 触发 UsageStageCard 整层淡出重建（曲线 surface 被替换）。意图
+			// 在 pending 与 ready 之间不变，因此键稳定；用户点开关切视图
+			// 时意图变化，仍照旧触发层切换。
+			const stageSubagentIntent = useFamily && subagentView && displayRecords.length > 0;
 			const stageSceneKey = [
 				detailMode,
 				stageSessionId,
 				scope,
-				subagentOn ? "subagent" : "aggregate",
+				stageSubagentIntent ? "subagent" : "aggregate",
 				familySessionId ?? "root",
 				drillBlock?.index ?? "no-root-turn",
 				famBlock?.index ?? "no-fam-turn",
 			].join("|");
 			const detailsSignature = `${stageSceneKey}|${childData?.status ?? "none"}`;
-			return jsxs("div", { className: "dp_themeScope dp_uv", "data-dp-theme": theme, "data-dp-skeleton": "stable", children: [
+			return jsxs("div", { ref: usageRootRef, className: "dp_themeScope dp_uv", "data-dp-theme": theme, "data-dp-skeleton": "stable", children: [
 				usageHead,
+				familyPreviewBanner,
+				familyDegraded && jsx("div", { className: "dp_uvWarn", role: "status", children: fill(t("usageFamilyPartial"), { n: familyMissing }) }, "familyPartial"),
+				familyDetailFailedBanner,
 				jsx(UsageKpiStrip, { rows: shownKpis }, "kpis"),
 				jsx(UsageStageCard, {
 					title: t("usageTime"), subtitle: turnLayer ? t("usageTurnStepMix") : stageSubtitle, nav: stageNav,
 					bars: stageBars, plotHead: stagePlotHead, chart: stageChart, turn: stageTurn, mode: turnLayer ? "turn" : "overview",
 					sceneKey: stageSceneKey,
 					wheelBridge: stageWheelBridge,
+					pending: familyHold, hiddenDelay: familyDelayHidden,
 				}, "curve"),
+				// 分析区常驻：pending 时是空段表（无假数据），数据到达后
+				// 直接在原槽位填充行，不再整块挂载/卸载造成下方跳动。
 				jsx("div", { key: "analysis", className: "dp_sessDetail dp_uvAnalysis", "data-dp-analysis": "session", children: stageAnalysis }),
 				jsx(UsageDetailsSwap, { signature: detailsSignature, mode: detailMode, children: [
 					// 总览详情：模型/类型摘要 → 回合树图 → 工具。不再插在
@@ -1102,12 +1321,19 @@ export { UsageStepMix, MIX_SPARSE_NOTE_MAX, mixClampWindow, mixAnchorZoom, mixRa
 								],
 							}),
 							!useFamily && turnItems.length > 0 && jsx("span", { className: "dp_uvCardSub", children: fill(t("usageTurnBiggest"), { label: turnItems[0].head }) }),
-							useFamily && familyTreeMode === "turn" && familyTurnItems.length > 0 && jsx("span", { className: "dp_uvCardSub", children: fill(t("usageTurnBiggest"), { label: familyTurnItems[0].head }) }),
+							useFamily && familyTreeMode === "turn" && !childDetailPendingShown && familyTurnItems.length > 0 && jsx("span", { className: "dp_uvCardSub", children: fill(t("usageTurnBiggest"), { label: familyTurnItems[0].head }) }),
 						] }),
 						jsx("div", { className: "dp_uvCardSub", children: useFamily && familyTreeMode === "session" ? t("usageFamilySessionNote") : t("usageTurnNote") }),
 						useFamily
 							? (familyTreeMode === "turn"
-								? jsx(UsageTreemap, { blocks: familyTurnItems, accentMap, t, onSelect: (r, rect) => openFamilyTurnBlock(familyTurnBlocks[r.turnIndex - 1], rect) })
+								? (childDetailPendingShown
+									// 按回合家族树依赖子代理 payload：明细未 settled
+									// 时不渲染只含部分成员的树，给局部加载占位。
+									? jsxs("div", { className: "dp_uvDetailLoad dp_uvDetailLoadSlim", role: "status", children: [
+										jsx(PulseProgress, { t, compact: true }),
+										jsx("span", { children: t("usageFamilyDetailLoading") }),
+									] })
+									: jsx(UsageTreemap, { blocks: familyTurnItems, accentMap, t, onSelect: (r, rect) => openFamilyTurnBlock(familyTurnBlocks[r.turnIndex - 1], rect) }))
 								: jsx(UsageTreemap, { blocks: familyItems, accentMap, t, activeKey: familySessionId !== null ? String(familySessionId) : null, onSelect: selectFamilySession }))
 							: jsx(UsageTreemap, { blocks: turnItems, accentMap, t, activeKey: rootDrill.turnKey ?? rootDrill.lastTurnKey, onSelect: selectRootTurn }),
 						!useFamily && jsx(UsageRestFootnote, { rest: restTurnBlocks, totalAll: summary.total, names, onSelect: selectRootTurn, t }),

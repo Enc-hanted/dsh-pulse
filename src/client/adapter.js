@@ -7,9 +7,10 @@
  * This file is a DELIBERATE exception to the official practices.md ban on
  * loading Harness Client packages as modules (dsh-doc references/practices.md,
  * line 36): the import rides the manifest's `dsh.client.external` table and
- * stays inside the compatibility window declared by `engines.dsh` in
- * package.json — outside that window this adapter is re-reviewed, not assumed
- * to hold. The official-path props contract of all seven wrapped controls is
+ * is aligned with the Host externals recorded in the live test notes in
+ * docs/COMPATIBILITY.md — there is no manifest version window, so on a host
+ * beyond those notes this adapter is re-reviewed, not assumed to hold. The
+ * official-path props contract of all seven wrapped controls is
  * pinned by the inline contract snapshots in the adapter phase of
  * test/client-smoke-test.mjs: a host upgrade that reshapes any wrapper's
  * interface fails `npm test` before it can reach a browser.
@@ -152,7 +153,10 @@ export function PillBtn({ active = false, fallbackClass = "dp_miniBtn", fallback
 	}
 	return jsx("button", {
 		type: "button",
-		className: `${fallbackClass}${active ? ` ${fallbackActiveClass}` : ""}`,
+		/** 与 Btn 同约定：fallbackClass 形态基底 + active 态类 + 附加 className
+		 *  合并而非互斥，保证调用方的自定义 class（如 dp_breakArmBtn）在
+		 *  official Pill 与 fallback button 两条路径都生效。 */
+		className: [fallbackClass, active ? fallbackActiveClass : "", className].filter(Boolean).join(" "),
 		"aria-pressed": active,
 		...rest,
 		children,

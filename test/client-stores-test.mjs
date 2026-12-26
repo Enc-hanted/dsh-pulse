@@ -48,7 +48,7 @@ const ENTRY = `export {
 export { fill } from "./i18n.js";
 export {
 	loadStats, statsState, subscribeStats,
-	PAYLOAD_CACHE_MS, payloadCache, isCachable, fetchStatsPayload,
+	PAYLOAD_CACHE_MS, payloadCache, isCachable, fetchStatsPayload, statsRequestKey,
 	invalidatePricingAndReload, getStatsProgress, subscribeStatsProgress,
 } from "./stores/stats.js";
 export { progressRatio, normalizeProgress } from "../progress.js";
@@ -383,6 +383,66 @@ try {
 		});
 		await assert.rejects(m.fetchStatsPayload("2026-11-01", "2026-11-07"), /progress stream ended before result/);
 		assert.equal(m.getStatsProgress(key), null, "a failed stream clears its progress entry");
+	});
+
+	// ---------------------------------------------------------------
+	await suite("family-scoped stats: root is sent, deduped and kept out of the dashboard cache", {}, async (m) => {
+		const from = "2026-12-01";
+		const to = "2026-12-07";
+		const root = "root/session 42";
+		const fullKey = `${from}:${to}`;
+		const familyKey = m.statsRequestKey(from, to, root);
+		assert.equal(m.statsRequestKey(from, to), fullKey, "unscoped reads keep the dashboard's from:to key");
+		assert.equal(m.statsRequestKey(from, to, ""), fullKey, "an empty root never becomes a family scope");
+		assert.equal(familyKey, `family:${root}:${from}:${to}`, "the root session id is part of the request identity");
+		const payload = { schema: 4, fromDay: from, toDay: to, sessions: [{ project: "alpha" }] };
+		const calls = [];
+		globalThis.fetch = async (url) => {
+			calls.push(String(url));
+			return { ok: true, status: 200, json: async () => payload };
+		};
+		const seen = [];
+		const un = m.subscribeStatsProgress(() => seen.push(m.getStatsProgress(familyKey)));
+		const got = await m.fetchStatsPayload(from, to, { root });
+		un();
+		assert.equal(calls.length, 1);
+		const requested = new URL(calls[0], "http://localhost");
+		assert.equal(requested.pathname, "/pulse/stats");
+		assert.equal(requested.searchParams.get("root"), root, "the root id travels verbatim in the query string");
+		assert.equal(requested.searchParams.get("from"), from);
+		assert.equal(requested.searchParams.get("to"), to);
+		assert.equal(got, payload, "the scoped body lands through the same schema validation");
+		assert.equal(m.payloadCache.get(fullKey), undefined, "a family reply never lands under the dashboard's window key");
+		assert.equal(m.payloadCache.get(familyKey), undefined, "family snapshots stay in the usage view's activity-keyed cache");
+		assert.equal(seen[0]?.phase, "connecting", "family progress is published under the scoped key");
+		assert.equal(m.getStatsProgress(familyKey), null, "scoped progress clears when the reply lands");
+
+		// Same root + same window: one shared in-flight request.
+		let release;
+		const gate = new Promise((resolve) => { release = resolve; });
+		let flights = 0;
+		globalThis.fetch = async () => {
+			flights += 1;
+			await gate;
+			return { ok: true, status: 200, json: async () => payload };
+		};
+		const first = m.fetchStatsPayload(from, to, { root });
+		const second = m.fetchStatsPayload(from, to, { root });
+		assert.equal(flights, 1, "concurrent reads of the same family share one request");
+		release();
+		await Promise.all([first, second]);
+
+		// The dashboard read of the same window still requests and caches the
+		// full corpus under its own key.
+		let fullUrl = "";
+		globalThis.fetch = async (url) => {
+			fullUrl = String(url);
+			return { ok: true, status: 200, json: async () => payload };
+		};
+		await m.fetchStatsPayload(from, to);
+		assert.equal(new URL(fullUrl, "http://localhost").searchParams.get("root"), null, "the dashboard read stays unscoped");
+		assert.equal(m.payloadCache.get(fullKey)?.payload, payload, "the dashboard read still fills its window cache");
+		m.payloadCache.delete(fullKey);
 	});
 
 	// ---------------------------------------------------------------

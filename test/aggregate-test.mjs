@@ -5,6 +5,7 @@ import {
   resolveWindow, sliceRecord, tierAt, timelineEvents, validDay,
 } from "../src/aggregate.js";
 import { modelKey } from "../src/view.js";
+import { applyAuxEntries, createAuxLedger } from "../src/host/aux-ledger.js";
 
 const DAY = 86400000;
 const noon = (offsetDays) => {
@@ -50,6 +51,20 @@ const w5 = resolveWindow({ from: "2020-01-01", to: today() }, 30);
 assert.equal(w5.toDay, today());
 assert.equal(localDay(dayStart(w5.fromDay) + (MAX_WINDOW_DAYS - 1) * DAY), today(), "over-long span trimmed to the cap");
 assert.equal(resolveWindow({ from: "garbage", to: today() }, 30).fromDay, daysAgo(30), "invalid bound falls back");
+
+// --- DST: window keys stay exact calendar days (US 2026 spring-forward/fall-back)
+{
+  const dstWindow = resolveWindow({ from: "2026-03-08", to: "2026-03-10" });
+  assert.deepEqual([dstWindow.fromDay, dstWindow.toDay], ["2026-03-08", "2026-03-10"]);
+  const dstKeys = balanceSpendSeries([{ t: Date.UTC(2026, 2, 9, 12), total: 10 }], "2026-03-06", "2026-03-12")
+    .map((d) => d.key);
+  assert.deepEqual(dstKeys, ["2026-03-06", "2026-03-07", "2026-03-08", "2026-03-09", "2026-03-10", "2026-03-11", "2026-03-12"],
+    "spring-forward week yields 7 distinct consecutive calendar days");
+  const fbKeys = balanceSpendSeries([{ t: Date.UTC(2026, 10, 2, 12), total: 10 }], "2026-10-30", "2026-11-03")
+    .map((d) => d.key);
+  assert.deepEqual(fbKeys, ["2026-10-30", "2026-10-31", "2026-11-01", "2026-11-02", "2026-11-03"],
+    "fall-back week yields 5 distinct calendar days, no duplicate keys");
+}
 
 // --- pricing tiers: Beijing-time peak/off-peak classification ----------------
 // Default hours are the official windows: 09:00–12:00 and 14:00–18:00
@@ -386,6 +401,33 @@ const compFork = foldEvents([
   { type: "compaction/summary", time: bj(12), seq: 1, data: { provider: "p", model: "m", usage: { inputTokens: 9 } } },
 ], {}, { inheritedEventCount: 2 });
 assert.deepEqual(compFork.byDay, {}, "an inherited compaction stays out of the fork");
+// timeline consistency: the same log folded as a projection and read as a
+// timeline must tell the same story — the compaction bill rides both, keyed
+// under the model its event names; no-model compactions stay uncounted in
+// both (nothing invented).
+const bothLogs = [
+  { type: "assistant/message", time: nineAm - 120_000, seq: 7,
+    data: { message: { source: { provider: "zai-coding-cn", model: "glm-5.3-flash" } },
+      usage: { inputTokens: 1000, outputTokens: 100 } } },
+  { type: "compaction/summary", time: nineAm - 60_000, seq: 8,
+    data: { compactionId: "c1", provider: "zai-coding-cn", model: "glm-5.3-flash",
+      usage: { inputTokens: 410_634, outputTokens: 3549, totalTokens: 414_183 } } },
+  { type: "compaction/summary", time: nineAm + 60_000, seq: 9,
+    data: { compactionId: "c2", provider: "deepseek-official", model: "deepseek-v4-flash",
+      usage: { inputTokens: 331_529, outputTokens: 2489 } } },
+  { type: "compaction/summary", time: nineAm + 90_000, seq: 10,
+    data: { compactionId: "c3", usage: { inputTokens: 50_000 } } },
+];
+const projTotal = Object.values(foldEvents(bothLogs).byDay)
+  .reduce((s, b) => s + b.input + b.output + b.cacheRead + b.cacheWrite, 0);
+const tlEvents = timelineEvents(bothLogs).events;
+const tlTotal = tlEvents.reduce((s, e) => s + e.i + e.o + e.cr + e.cw, 0);
+assert.equal(tlTotal, 742_163 + 6_038 + 1_100, "the timeline counts the compaction bill too");
+assert.equal(tlTotal, projTotal, "projection fold and timeline tell the same total");
+assert.equal(tlEvents.length, 3, "the model-less compaction is not a timeline usage entry");
+const tlKeys = new Set(tlEvents.map((e) => e.key));
+assert.ok(tlKeys.has("zai-coding-cn\u0000glm-5.3-flash") && tlKeys.has("deepseek-official\u0000deepseek-v4-flash"),
+  "compaction enters the per-model distribution under its own keys");
 
 // --- timeline report requests (call counts; no usage event exists) ----------
 const tlFoldView = foldEvents([
@@ -844,5 +886,164 @@ assert.deepEqual(timelineEvents([
   { seq: 0, type: "plugin:timeline/failure", time: 700, data: { id: "r0" } },
   { seq: 1, type: "plugin:timeline/report", time: 800, data: { report: { id: "r1" } } },
 ], { inheritedEventCount: 1 }).aux, [{ t: 800, kind: "timeline-report" }], "an inherited outcome stays out");
+
+// --- aux ledger (createAuxLedger): in-memory buckets, purpose split, guards ---
+{
+  const ledger = createAuxLedger({ ctx: {} }); // storage facility absent → memory-only
+  await ledger.ready; // resolves immediately when storage is absent
+  const t1 = noon(-1); // yesterday noon → one (day, hour) bucket
+  const day1 = localDay(t1);
+  // same (session/day/hour/model) accumulates into one bucket
+  assert.equal(ledger.record({ at: t1, provider: "deepseek-official", model: "deepseek-v4-flash", usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, cacheWriteTokens: 2 }, sessionId: "s1" }), true);
+  assert.equal(ledger.record({ at: t1 + 60000, provider: "deepseek-official", model: "deepseek-v4-flash", usage: { inputTokens: 1 }, sessionId: "s1" }), true);
+  const entries = ledger.sessionEntries("s1");
+  assert.equal(entries.length, 1, "one (day/hour/model) bucket for the same hour");
+  assert.deepEqual([entries[0].i, entries[0].o, entries[0].cr, entries[0].cw], [11, 5, 3, 2], "the bucket accumulates all four token kinds");
+  assert.equal(entries[0].key, "deepseek-official\u0000deepseek-v4-flash", "the composite model key survives");
+  // entry `t` is the hour midpoint, `sessionTimelineEvents` keeps the token shape
+  const hh1 = String(new Date(t1).getHours()).padStart(2, "0");
+  assert.equal(entries[0].t, dayStart(day1) + Number(hh1) * 3600000 + 1800000, "t is the hour midpoint");
+  assert.deepEqual(ledger.sessionTimelineEvents("s1"), [{ t: entries[0].t, i: 11, o: 5, cr: 3, cw: 2, key: entries[0].key }]);
+  // control characters can never inject a 0x01 bucket-key boundary
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 2 }, sessionId: "s2\u0001extra" }), true);
+  assert.equal(ledger.sessionEntries("s2extra").length, 1, "a 0x01-bearing session id folds into its stripped form");
+  assert.equal(ledger.sessionEntries("s2").length, 0, "the stripped prefix alone matches nothing");
+  // unattributed entries split by purpose (the purpose itself is never kept)
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 4 }, purpose: "p" }), true);
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 6 }, purpose: "p" }), true);
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 100 }, purpose: "q" }), true);
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 9 }, purpose: "x\u0000yz" }), true, "control chars in the purpose are stripped, the record still counts");
+  const sum = ledger.unattributedSummary(() => [], day1, day1);
+  assert.notEqual(sum, null, "in-window unattributed usage yields a summary");
+  assert.deepEqual(sum.totals, { input: 119, output: 0, cacheRead: 0, cacheWrite: 0, tokens: 119 }, "purpose buckets merge into the window totals without drift");
+  assert.deepEqual(sum.modelsByDay[day1]["a\u0000m"].input, 119);
+  // out-of-window → null, not an empty object
+  assert.equal(ledger.unattributedSummary(() => [], "2099-01-01", "2099-12-31"), null, "an empty window is null");
+  // invalid / all-zero usage is refused, never invents a bucket
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: { inputTokens: 0 } }), false);
+  assert.equal(ledger.record({ at: t1, provider: "a", model: "m", usage: null }), false);
+  assert.equal(ledger.record({ at: t1 }), false, "no usage at all is refused");
+  assert.equal(ledger.record(null), false, "null input is refused");
+  assert.equal(ledger.unattributedSummary(() => [], day1, day1).totals.input, 119, "refused records left no trace");
+  // session entries of an unknown id are an empty array
+  assert.deepEqual(ledger.sessionEntries("nobody"), []);
+  await ledger.dispose();
+}
+
+// --- applyAuxEntries: copy-on-write merge into a windowed record --------------
+{
+  const hoursOf = () => [10, 11]; // constant peak spec: Beijing 10:30 peak, 20:30 offpeak
+  const tPeak = Date.UTC(2026, 7, 14, 2, 30, 0); // Beijing 10:30 → peak
+  const tOff = Date.UTC(2026, 7, 14, 12, 30, 0); // Beijing 20:30 → offpeak
+  const dayP = localDay(tPeak);
+  const hhP = String(new Date(tPeak).getHours()).padStart(2, "0");
+  const record = {
+    id: "r1", day: dayP, project: "p", lastAt: tPeak - 1000,
+    byDay: { [dayP]: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 } },
+    modelsByDay: { [dayP]: { m0: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 } } },
+    hoursByDay: { [dayP]: { [hhP]: { m0: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 } } } },
+    tiersByDay: { [dayP]: { m0: {
+      input: { peak: 1, offpeak: 0 }, output: { peak: 1, offpeak: 0 },
+      cacheRead: { peak: 1, offpeak: 0 }, cacheWrite: { peak: 1, offpeak: 0 },
+    } } },
+    turnsByDay: { [dayP]: 5 }, toolCallsByDay: { [dayP]: 7 }, toolHistogramByDay: {}, auxByDay: {},
+  };
+  const byDayRef = record.byDay;
+  const dayRef = record.byDay[dayP];
+  const modelDayRef = record.modelsByDay[dayP];
+  const hourDayRef = record.hoursByDay[dayP];
+  const tierDayRef = record.tiersByDay[dayP];
+  const daySnapshot = JSON.parse(JSON.stringify(record.byDay[dayP]));
+  const entries = [
+    { t: tPeak, key: "k1", i: 10, o: 4, cr: 2, cw: 1 },
+    { t: tPeak - 45 * DAY, key: "k1", i: 999, o: 0, cr: 0, cw: 0 }, // before the window
+    { t: tPeak + 45 * DAY, key: "k1", i: 888, o: 0, cr: 0, cw: 0 }, // after the window
+    { t: tPeak, key: "k2", i: 0, o: 0, cr: 0, cw: 0 }, // all-zero → skipped
+    { t: 0, key: "k1", i: 5, o: 0, cr: 0, cw: 0 }, // invalid t → skipped
+  ];
+  const out = applyAuxEntries(record, entries, hoursOf, dayP, dayP);
+  assert.equal(out, record, "the same record is returned");
+  // COW: every shared day object is left untouched, the record's maps are fresh
+  assert.notEqual(record.byDay, byDayRef, "byDay is replaced, not mutated in place");
+  assert.notEqual(record.byDay[dayP], dayRef);
+  assert.notEqual(record.modelsByDay[dayP], modelDayRef);
+  assert.notEqual(record.hoursByDay[dayP], hourDayRef);
+  assert.notEqual(record.tiersByDay[dayP], tierDayRef);
+  assert.deepEqual(dayRef, daySnapshot, "the original (cache-shared) day object keeps its exact values");
+  assert.deepEqual(record.modelsByDay[dayP].m0, { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }, "pre-existing per-model values survive the merge");
+  // merged values: only the single in-window nonzero entry landed
+  assert.deepEqual(record.byDay[dayP], { input: 11, output: 5, cacheRead: 3, cacheWrite: 2 });
+  assert.deepEqual(record.modelsByDay[dayP].k1, { input: 10, output: 4, cacheRead: 2, cacheWrite: 1 });
+  assert.deepEqual(record.hoursByDay[dayP][hhP].k1, { input: 10, output: 4, cacheRead: 2, cacheWrite: 1 });
+  // tiers ride the CALLER's hoursOf: Beijing 10:30 under [10,11] is peak
+  assert.equal(tierAt(tPeak, hoursOf("k1")), "peak");
+  assert.deepEqual(record.tiersByDay[dayP].k1.input, { peak: 10, offpeak: 0 });
+  assert.deepEqual(record.tiersByDay[dayP].k1.output, { peak: 4, offpeak: 0 });
+  assert.equal(record.tiersByDay[dayP].k2, undefined, "a skipped entry invents no tier row at all");
+  // turns / tool-calls / histograms / aux estimates are never touched
+  assert.deepEqual(record.turnsByDay, { [dayP]: 5 });
+  assert.deepEqual(record.toolCallsByDay, { [dayP]: 7 });
+  assert.deepEqual(record.toolHistogramByDay, {});
+  assert.deepEqual(record.auxByDay, {});
+  // lastAt moves forward to the newest in-window entry, never backward
+  assert.equal(record.lastAt, tPeak);
+  record.lastAt = tPeak + 5000;
+  applyAuxEntries(record, entries, hoursOf, dayP, dayP);
+  assert.equal(record.lastAt, tPeak + 5000, "a newer lastAt is never pulled back");
+  // offpeak placement, isolated record
+  const bare = { byDay: {}, modelsByDay: {}, hoursByDay: {}, tiersByDay: {}, day: null, lastAt: null };
+  const dayO = localDay(tOff);
+  applyAuxEntries(bare, [{ t: tOff, key: "k", i: 3, o: 0, cr: 0, cw: 0 }], hoursOf,
+    dayO < dayP ? dayO : dayP, dayO > dayP ? dayO : dayP);
+  assert.equal(tierAt(tOff, hoursOf("k")), "offpeak");
+  assert.equal(bare.tiersByDay[dayO].k.input.offpeak, 3, "the offpeak entry lands in the offpeak side");
+  assert.equal(bare.tiersByDay[dayO].k.input.peak, 0);
+  // a record with no in-window day takes the entry's day (synthetic records)
+  assert.equal(bare.day, dayO, "the anchor day fills from the entry");
+  assert.equal(bare.lastAt, tOff);
+  // nothing at all merges: maps stay empty, no anchor invented
+  const empty = { byDay: {}, modelsByDay: {}, hoursByDay: {}, tiersByDay: {}, day: null, lastAt: null };
+  applyAuxEntries(empty, [{ t: tPeak, key: "k", i: 0, o: 0, cr: 0, cw: 0 }], hoursOf, dayP, dayP);
+  assert.deepEqual(empty, { byDay: {}, modelsByDay: {}, hoursByDay: {}, tiersByDay: {}, day: null, lastAt: null }, "an all-zero entry list changes nothing");
+}
+
+// --- aux ledger flush/restore race: a late restore is never overwritten -------
+{
+  const t = noon(-2);
+  const day = localDay(t);
+  const hh = String(new Date(t).getHours()).padStart(2, "0");
+  const bucketKey = ["old", day, hh, "p\u0000m", ""].join("\u0001");
+  let written = null;
+  const domain = {
+    global: {
+      get: () => ({ v: 1, buckets: [[bucketKey, 11, 7, 5, 2]] }),
+      set: async (value) => { written = value; },
+    },
+    close: async () => {},
+  };
+  let releaseOpen;
+  const gate = new Promise((resolve) => { releaseOpen = resolve; });
+  const ctx = {
+    get: (name) => (name === "storageDomain" ? { open: () => gate.then(() => domain) } : null),
+    effect: (fn) => fn(),
+  };
+  const ledger = createAuxLedger({ ctx });
+  // recorded BEFORE the restore resolves: lands in memory now, must survive it
+  assert.equal(ledger.record({ at: t, provider: "p", model: "m", usage: { inputTokens: 4, outputTokens: 1 }, sessionId: "old" }), true);
+  releaseOpen();
+  await ledger.ready;
+  const entries = ledger.sessionEntries("old");
+  assert.deepEqual([entries[0].i, entries[0].o, entries[0].cr, entries[0].cw], [15, 8, 5, 2], "restored 11+7 / 4+1 add up in one bucket");
+  await ledger.flush(); // a flush awaits ready — it must carry BOTH halves
+  assert.notEqual(written, null, "flush writes once the restore settled");
+  const row = written.buckets.find((r) => r[0] === bucketKey);
+  assert.deepEqual([row[1], row[2], row[3], row[4]], [15, 8, 5, 2], "the restored bucket is not lost by the post-restore flush");
+  await ledger.dispose();
+  // storage absent: flush is a no-op and ready still resolves
+  const memory = createAuxLedger({ ctx: {} });
+  await memory.ready;
+  await memory.flush();
+  await memory.dispose();
+}
 
 console.log("aggregate-test: all assertions passed");

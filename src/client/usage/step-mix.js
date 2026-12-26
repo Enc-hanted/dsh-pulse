@@ -3,7 +3,8 @@ import { Btn } from "../adapter.js";
 import { fill } from "../i18n.js";
 import { fmtTokens } from "../stores/format.js";
 import { quotaDur } from "../quota.js";
-import { fmtClockMs } from "../../view.js";
+import { fmtClockMs, MAX_SESSION_BREAKS } from "../../view.js";
+import { BREAK_DUP_PX, BREAK_SNAP_PX } from "./break-snap.js";
 import { clamp01, fmtDurShort } from "./shared.js";
 import { useZoomViewport, DRAG_START_PX, readWheel } from "../use-zoom-viewport.js";
 import { stepAtlasModel, stepCumulativeSeries } from "./atlas-model.js";
@@ -205,6 +206,18 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 			const [selectedStep, setSelectedStep] = useState(null);
 			const [breakDragPreview, setBreakDragPreview] = useState(null);
 			const dragTargetRef = useRef(null);
+			// 断点落点的短提示（重复/上限）：约 1.8s 自动消失；role=status
+			// 可读，绝对定位在覆盖层内不挤占布局。
+			const [breakNotice, setBreakNotice] = useState(null);
+			const breakNoticeTimerRef = useRef(null);
+			const showBreakNotice = (key) => {
+				setBreakNotice(key);
+				if (breakNoticeTimerRef.current !== null) clearTimeout(breakNoticeTimerRef.current);
+				breakNoticeTimerRef.current = setTimeout(() => { breakNoticeTimerRef.current = null; setBreakNotice(null); }, 1800);
+			};
+			useEffect(() => () => {
+				if (breakNoticeTimerRef.current !== null) clearTimeout(breakNoticeTimerRef.current);
+			}, []);
 			const viewMode = selectedStep === null ? "distribution" : "spotlight";
 			const prevViewRef = useRef(viewMode);
 			const outgoingViewRef = useRef(null);
@@ -269,6 +282,10 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 					if (breakArmed && typeof onBreakArmedChange === "function") onBreakArmedChange(false);
 				}
 			}, [selectedStep, breakArmed]);
+			// 解除 armed：清掉 armed 悬停的落点预览引导线。
+			useEffect(() => {
+				if (!breakArmed) setBreakDragPreview((prev) => (prev === null ? prev : null));
+			}, [breakArmed]);
 			useEffect(() => {
 				if (selectedStep === null && !(breakArmed && typeof onBreakArmedChange === "function")) return undefined;
 				const onKey = (e) => {
@@ -361,42 +378,85 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 			};
 			const rawStepOf = (st) => (st === null || st === undefined || detail === null || detail === undefined || !Array.isArray(detail.steps)
 				? null : (detail.steps[st.rawIndex] ?? null));
-			/** 断点 armed 时点柱区：按真实渲染列（不是分数窗口的线性步号）
-			 *  取 step，再把列内比例映回该步真实 [start, end]。 */
-			const breakTimeAt = (clientX) => {
+			/** 断点落点统一计算（拖入预览 / armed 悬停 / armed 单击共用）：
+			 *  按真实渲染列取 step，再把列内比例映回该步真实 [start, end]；
+			 *  在 8px 屏幕距离内吸附到当前可见步的起止边界（与绘制同一套
+			 *  等宽列坐标），否则自由落点。返回 {time, snapped, pct} 或 null。 */
+			const breakTargetAt = (clientX, clientY) => {
+				if (selectedStep !== null) return null;
 				const rect = barAreaRef.current?.getBoundingClientRect();
 				if (!rect || !(rect.width > 0)) return null;
+				if (clientX < rect.left || clientX > rect.right) return null;
+				if (clientY !== undefined && Number.isFinite(clientY)) {
+					const zone = zoomRef.current?.getBoundingClientRect?.();
+					// 原.dragHit 的纵向命中范围：指针必须落在整个 Step 绘图区
+					// （上下轨）矩形内，柱区上/下方的空白不产生引导线/落点。
+					if (!zone || clientY < zone.top || clientY > zone.bottom) return null;
+				}
 				const col = stepColumnAt(clamp01((clientX - rect.left) / rect.width), winRef.current, n);
 				if (col === null) return null;
 				const st = steps[col.index];
 				if (st === undefined) return null;
-				return stepTimeAt(rawStepOf(st), col.local);
+				const rawList = Array.isArray(detail?.steps) ? detail.steps : [];
+				let time = stepTimeAt(rawStepOf(st), col.local);
+				if (time === null) return null;
+				const w0 = Math.max(0, Math.floor(winRef.current.from) - 1);
+				const w1 = Math.min(n - 1, Math.ceil(winRef.current.to) - 2);
+				const count = Math.max(1, w1 - w0 + 1);
+				const projectCoord = (index, local) => rect.left + ((index - w0 + local) / count) * rect.width;
+				let snapped = null;
+				let bestD = BREAK_SNAP_PX;
+				for (let v = w0; v <= w1; v += 1) {
+					const rw = rawStepOf(steps[v]);
+					if (rw === null) continue;
+					const s = Number(rw.start);
+					const e2 = Number.isFinite(rw.end) ? Number(rw.end) : NaN;
+					if (!Number.isFinite(s) || !(e2 > s)) continue;
+					for (const [edge, local] of [[s, 0], [e2, 1]]) {
+						const d = Math.abs(projectCoord(v, local) - clientX);
+						if (d <= bestD) { bestD = d; snapped = { t: edge, index: v, local }; }
+					}
+				}
+				let index = col.index;
+				let local = col.local;
+				if (snapped !== null) { time = snapped.t; index = snapped.index; local = snapped.local; }
+				return { time, snapped: snapped !== null, pct: ((index - w0 + local) / count) * 100 };
 			};
-			const placeBreakAt = (time) => {
-				if (time === null || time === undefined || typeof onBreakAdd !== "function") return false;
-				onBreakAdd(time);
+			/** 落点提交（拖入与 armed 单击同一套）：上限/近重复给出短提示并
+			 *  拒绝，绝不静默、绝不误删已有断点；成功才解除 armed。近重复 =
+			 *  与任一已有断点时间相等或绘制 x 距离 ≤ 6px。 */
+			const placeBreakTarget = (hit) => {
+				if (hit === null || hit === undefined) return false;
+				if (breaks.length >= MAX_SESSION_BREAKS) { showBreakNotice("sessionBreakLimit"); return false; }
+				const rawList = Array.isArray(detail?.steps) ? detail.steps : [];
+				const rect = barAreaRef.current?.getBoundingClientRect();
+				let dup = breaks.includes(hit.time);
+				if (!dup && rect && rect.width > 0) {
+					const w0 = Math.max(0, Math.floor(winRef.current.from) - 1);
+					const w1 = Math.min(n - 1, Math.ceil(winRef.current.to) - 2);
+					const count = Math.max(1, w1 - w0 + 1);
+					const pxOf = (time) => {
+						const coord = timeToStepCoord(time, rawList);
+						if (coord === null) return null;
+						return rect.left + ((coord.index - w0 + coord.local) / count) * rect.width;
+					};
+					const px = pxOf(hit.time);
+					if (px !== null) {
+						dup = breaks.some((b) => {
+							const bx = pxOf(b);
+							return bx !== null && Math.abs(bx - px) <= BREAK_DUP_PX;
+						});
+					}
+				}
+				if (dup) { showBreakNotice("sessionBreakDup"); return false; }
+				if (typeof onBreakAdd !== "function") return false;
+				onBreakAdd(hit.time);
 				if (typeof onBreakArmedChange === "function") onBreakArmedChange(false);
 				return true;
 			};
 			/** Drag-from-button preview/drop: valid only over the whole Step plot
 			 *  (both bands), and never in the request-ledger spotlight. */
-			const dragHit = (clientX, clientY) => {
-				if (selectedStep !== null) return null;
-				const zone = zoomRef.current?.getBoundingClientRect?.();
-				const bars = barAreaRef.current?.getBoundingClientRect?.();
-				if (!zone || !bars || !(bars.width > 0)) return null;
-				if (clientX < zone.left || clientX > zone.right || clientY < zone.top || clientY > zone.bottom) return null;
-				const col = stepColumnAt(clamp01((clientX - bars.left) / bars.width), winRef.current, n);
-				if (col === null) return null;
-				const st = steps[col.index];
-				if (st === undefined) return null;
-				const time = stepTimeAt(rawStepOf(st), col.local);
-				if (time === null) return null;
-				const first = Math.max(0, Math.floor(winRef.current.from) - 1);
-				const last = Math.min(n - 1, Math.ceil(winRef.current.to) - 2);
-				const count = Math.max(1, last - first + 1);
-				return { time, pct: ((col.index - first + col.local) / count) * 100 };
-			};
+			const dragHit = (clientX, clientY) => breakTargetAt(clientX, clientY);
 			dragTargetRef.current = {
 				previewAt(clientX, clientY) {
 					const hit = dragHit(clientX, clientY);
@@ -406,7 +466,7 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 				dropAt(clientX, clientY) {
 					const hit = dragHit(clientX, clientY);
 					setBreakDragPreview(null);
-					return hit !== null && placeBreakAt(hit.time);
+					return placeBreakTarget(hit);
 				},
 				cancelPreview() { setBreakDragPreview(null); },
 			};
@@ -432,7 +492,13 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 			};
 			const onPointerMove = (e) => {
 				const g = bandRef.current;
-				if (g === null) return;
+				if (g === null) {
+					// armed 悬停：与拖入同一套落点计算与同一条引导线（含吸附
+					// 态标记），预览即所见即所落；未 armed 不残留预览。
+					if (breakArmed && selectedStep === null) setBreakDragPreview(breakTargetAt(e.clientX, e.clientY));
+					else setBreakDragPreview((prev) => (prev === null ? prev : null));
+					return;
+				}
 				const at = stepAt(e.clientX);
 				if (at === null) return;
 				g.t2 = at;
@@ -452,7 +518,7 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 					animateTo(mixClampWindow(Math.min(g.t1, g.t2), Math.max(g.t1, g.t2), maxIdx));
 				} else if (movedPx < DRAG_START_PX) {
 					if (breakArmed && typeof onBreakAdd === "function") {
-						placeBreakAt(breakTimeAt(e.clientX));
+						placeBreakTarget(breakTargetAt(e.clientX, e.clientY));
 						return;
 					}
 					const hit = steps.find((st) => st.step === Math.floor(g.t1)) ?? steps[Math.floor(g.t1) - 1];
@@ -463,6 +529,7 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 				}
 			};
 			const onPointerCancel = () => { bandRef.current = null; setBand(null); };
+			const onPointerLeave = () => { setBreakDragPreview((prev) => (prev === null ? prev : null)); };
 			const wrapMixView = (node) => {
 				lastViewNodeRef.current = node;
 				const outgoing = outgoingViewRef.current;
@@ -666,8 +733,8 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 					headerExtra,
 				] }),
 				jsxs("div", {
-					className: `dp_uvMixZoom${canCanvas ? " dp_uvAtlasStep" : ""}`, ref: zoomRef,
-					onPointerDown, onPointerMove, onPointerUp, onPointerCancel,
+					className: `dp_uvMixZoom${canCanvas ? " dp_uvAtlasStep" : ""}${breakDragPreview !== null ? " dp_uvMixDropTarget" : ""}`, ref: zoomRef,
+					onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onPointerLeave,
 					children: [
 						jsxs("div", { className: "dp_uvMixTracks", children: [
 							jsx("span", { className: "dp_uvMixTrackName", children: t("usageStepDuration") }),
@@ -690,9 +757,10 @@ import { AtlasStepCanvas } from "./atlas-step-canvas.js";
 							// band 的相对百分比就贴在真正的步号上（不背 4.5em 标签列）。
 							jsxs("div", { className: "dp_uvMixOverlay", children: [
 								breakDragPreview !== null && jsxs("span", {
-									className: "dp_uvMixDragGuide", style: { left: `${Math.max(0, Math.min(100, breakDragPreview.pct)).toFixed(2)}%` }, "aria-hidden": true,
-									children: jsx("span", { className: "dp_uvMixDragTag", children: fmtClockMs(breakDragPreview.time) }),
+									className: `dp_uvMixDragGuide${breakDragPreview.snapped ? " dp_curveDragGuideSnapped" : ""}`, style: { left: `${Math.max(0, Math.min(100, breakDragPreview.pct)).toFixed(2)}%` }, "aria-hidden": true,
+									children: jsx("span", { className: "dp_uvMixDragTag", children: `${fmtClockMs(breakDragPreview.time)}${breakDragPreview.snapped ? ` · ${t("sessionBreakSnapTag")}` : ""}` }),
 								}),
+								breakNotice !== null && jsx("span", { className: "dp_breakNotice", role: "status", children: t(breakNotice) }),
 								breakMarks.map((m) => jsx("span", {
 									className: "dp_uvMixBreakMark", style: { left: `${m.x.toFixed(2)}%` }, "aria-hidden": true,
 								}, `b${m.b}`)),

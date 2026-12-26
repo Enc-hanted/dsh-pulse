@@ -2,10 +2,10 @@
 
 **简体中文** · [English](./en/COMPATIBILITY.md)
 
-dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在运行时探测，某个席位缺席时只降级该席位。
+dsh-pulse 不按 dsh 版本分发不同构建：宿主能力在运行时探测，某个席位缺席时只降级该席位。
 
 - [支持矩阵](#支持矩阵)
-- [地板是如何求值的](#地板是如何求值的)
+- [版本门禁与实测说明](#版本门禁与实测说明)
 - [运行时降级](#运行时降级)
 - [护栏](#护栏)
 - [终端面（dsh-tui）](#终端面dsh-tui)
@@ -15,7 +15,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 | 组件 | 支持范围 | 备注 |
 | --- | --- | --- |
-| dsh 宿主 | `>=0.2.0-rc.2 <0.4` | 覆盖 0.2.x 与 0.3.x 系列，含预发布；不支持 0.1.x |
+| dsh 宿主 | 不设版本门槛 | 不声明 `engines.dsh`，DSH 接缝 peer 不限定版本；实测记录见下，未列出的版本不保证 |
 | Node.js | `>=22.19` | |
 | Web 前端 | 完整面板 + 会话浮层 | 客户端侧声明 `platform: "web"` |
 | dsh-tui（可选） | `>=0.13.0 <0.17`，已在 0.16.1 上验证 | 独立的第三方终端前端，需单独安装 |
@@ -25,11 +25,35 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 接缝包（`@deepseek-ai/dsh-credentials`、`@deepseek-ai/dsh-storage-domain`）是 **peer 依赖**，从不直接依赖：宿主通过拦截 peer 列表来解析 linked-root 模块，所以插件内的私有副本会静默遮蔽宿主自己的接缝（如 0.1.7 插件装进 0.2.1 宿主）。启动日志会打印 `dsh-pulse <version> on seams dsh-credentials <version> / dsh-storage-domain <version>`，版本错配不用剖开 `node_modules` 就能看见。
 
-## 地板是如何求值的
+## 版本门禁与实测说明
 
-`engines.dsh` 存在时以它为准：dsh 的插件兼容性检查（`dsh-app-boot`）求值 `satisfies(version, range, { includePrerelease: true })`，如果插件声明了 `engines.dsh`，就由这个判定单独决定，peer 范围被忽略。早于 `engines.dsh` 的旧内核只检查 peer 范围。两条路径都靠声明 `>=0.2.0-rc.2 <0.4` 满足，所以一个地板就能覆盖运行 0.2.x 与 0.3.x（含预发布）的宿主。注意 `<0.3` 这种上界不会放行 `0.3.0-alpha.1`：预发布版本在 semver 上属于 `0.3.0` 的预发布，需要显式把上界放到 `<0.4`，或者用 `^0.3.0-alpha.1` 这样的下界写法。
+当前 dsh-pulse 不再设置 dsh 宿主版本门槛：`package.json` 不声明 `engines.dsh`，两条 DSH 接缝 peer（`@deepseek-ai/dsh-credentials`、`@deepseek-ai/dsh-storage-domain`）的版本范围是 `"*"`。两处都要放开——DSH 在 `engines.dsh` 存在时只按它判定，缺失时才求值每个 `@deepseek-ai/dsh*` 的 peer 范围；此前两处都写着 `>=0.2.0-rc.2 <0.4`，只删 `engines.dsh` 仍会被 peer 范围以 `incompatible-version` 拒绝。现在版本兼容性由下面的实测结果说明，而不是由 semver 声明代替。
 
-> **为什么不用单点地板？** 用 `>=0.2.1-alpha.5` 做地板会让 dsh-tui 内核（当时是 0.2.0-rc.2）以 `skipping profile bundle "dsh-pulse"` 拒绝整个 bundle。web 和 dsh-tui 是两个不同的内核；地板必须描述整个系列，而不是某一个正在运行的副本。
+### 实测记录
+
+最近一次实测：**2026-12-24**，Windows，Node.js **v24.14.1**，DSH **0.4.0-alpha.1**（`@deepseek-ai/dsh` 与随附 Web 包同版本），`web` profile，源码目录以 `link:` 挂载。
+
+- **加载**：解除门禁后重新组合，`dsh-pulse@0.7.0` 不再报 `incompatible-version`；bundle 列出 `pulse`、`pulse-tui` 两行，`include:pulse` 为 `enabled: true` / `fiberPhase: active`，`include:pulse-tui` 在 web profile 中按设计保持停用。主实例激活后，`pulse_balance.json` 与 `pulse_quota.json` 的修改时间随之刷新。
+- **客户端注册**：已连接的 0.4.0-alpha.1 Web 页面实时槽位树显示 `sidebar.footer.action`（`pulse`）、`shell.overlay`（`pulse`）、`settings.section`（`pulse`）、`conversation.view`（`pulse-usage`）均为 `active: true`。
+- **主机接口**：另起一个全新的隔离 DSH 0.4.0-alpha.1 主页（最小 Web 组合：`dsh-base` + `dsh-web-app` + `dsh-pulse`，空会话库），经启动 Token 登录后实测：`GET /pulse/stats` → 200（`schema: 4`，30 天零值基线）；`GET /pulse/settings` → 200；`GET /pulse/pricing-card` → 200（`ok: true`）；`GET /pulse/balance` → 200（未配置密钥时 `configured: false`）；`GET /pulse/quota` → 200（空 `providers`）；`GET /pulse/session?id=does-not-exist` → 404 JSON 错误。
+- **可选工具包**：同一隔离实例额外装入 `packages/dsh-pulse-usage-query` 后，`usage_query` 已注册到 0.4.0-alpha.1 的工具注册表（`getRegistration("usage_query")` 可解析，带参数 schema、输出 schema、`render` 与 `execute`）；直接执行 `{ window: "today" }` 返回零值基线（四项 token 为 0、`costCny: null`、`hint: "full dashboard: /pulse"`）。该包是单独定版的 opt-in 包，不在默认 bundle 中。
+- **自动化测试**：`npm test` 在本次改动后全部通过（14 个测试套件）。宿主契约测试基于开发树固定的 `0.3.0-rc.2` 接缝；真实 0.4 宿主由上面的运行时实测覆盖。
+- **对照升级指南**：核对了 `v0.3.0-rc.2` 至 `v0.4.0-alpha.1` 与插件所用接口相关的条目（设置、投影缓存与会话读取、工作区归档字段、`auxiliary-model` / Timeline 事件、Cordis 关联服务键）。插件使用的接缝在 0.4.0-alpha.1 中仍存在：`archivedSessionIds` 仍在工作区快照中，Cordis 的 `.` 关联键仍由运行时兼容。
+
+### 没有实测的部分
+
+- **dsh-tui 终端面**：本次只实测 Web 面；`pulse-tui` 行在 `web` profile 中按设计停用，未在 dsh-tui 内核上验证 0.4.0-alpha.1。其可选 peer 范围保持 `>=0.13.0 <0.17`。
+- **其他 DSH 版本**：0.2.x / 0.3.x 的既有验证记录仍可参考历史备注与开发树。解除门禁不等于每个版本都验证过，其他版本可能工作，也可能遇到未发现的接缝变化。
+- **真实会话数据的全量回归**：隔离实例使用空会话库，验证了加载、接缝形状与接口零值基线；主实例带着现有历史数据激活并完成槽位注册，但本次没有逐页点击走查，也没有核对真实账单或统计数值。
+- **非 Windows 平台**本次未实测。
+
+## 运行时辅助计量（`llm/stream` 旁路）
+
+宿主的 `llm` 服务可用时，dsh-pulse 旁听全局 `llm/stream` waterfall：只读取每个流最后一个 `usage` chunk，并只把数字与标识（结束时间、provider/model、四类 token、截断的 purpose、可选 sessionId）按“会话 / 日 / 小时 / 模型”聚合进自己的 `pulse_aux` 存储域。它不保存提示词、回复或工具内容，不改请求、不改写或延迟返回的 chunk；旁听或落盘失败都不影响模型调用。账本先写内存、去抖写入，fiber 卸载时 flush；保留期覆盖最宽统计窗口并有桶数上限。
+
+- **只补日志没有精确记账的调用**：主循环请求（`agent/request` 的 live turn signal，或冻结的 loop-built 请求；不依赖跨模块副本不可靠的 WeakSet 标记）以及 purpose `compaction`、`session-title` 被排除；purpose `timeline-report`、未知 purpose 或缺省 purpose 的非主循环辅助调用被捕获。官方会话标题与官方 `web_search` 仍按原日志方式估算；服务端搜索由原始 `fetch` 发起，不经过 `ctx.llm`。
+- **归属**：只有调用方在 `options` 里带了 `sessionId` 才计入该会话；没带的只进入全局“未归属辅助调用”，绝不猜归属。未归属条目按真实模型计入日/总计与费用，暂不进入小时趋势（它只保留全日粒度）；`root` 家族范围的 `/pulse/stats` 不携带未归属条目。
+- **边界**：旁听只覆盖启用期间经 `ctx.llm` 的调用，历史不追补；绕过 DSH LLM 服务的原始 HTTP/fetch 调用不可见。没有 `llm` 服务、或旧宿主没有 `llm/stream` waterfall 时该旁路不启用，只保留日志口径。一个没有 purpose、带 `sessionId` 且被调用方冻结的未知请求会被保守排除（少计而不是重复计入）。没有 `sessionId` 的第三方辅助调用虽能计入全局真实模型合计，但无法归到某个会话或任务。统计与费用仍来自会话日志投影与这份旁路账本，不有第二个计量系统。
 
 ## 运行时降级
 
@@ -72,7 +96,7 @@ dsh-pulse 对每一代受支持的 dsh 都是同一份构建：宿主能力在�
 
 ## 历史代际备注
 
-**v0.6.0+ 仅支持 dsh ≥ 0.2.0-rc.2（Node ≥ 22.19）；0.1.x 系列已退役。** v0.4.4 及更早在 0.1.5-rc.3 上以经典注册验证过；v0.4.5 的代际启发式曾误路由 0.1.5–0.1.6 经典线，v0.6.0 起改为结构探测。要点：
+**历史版本**：v0.6.0 至已发布的 v0.7.0 曾把 dsh 宿主范围声明为 `>=0.2.0-rc.2 <0.4`（Node ≥ 22.19）；当前工作区已移除该门禁，见[版本门禁与实测说明](#版本门禁与实测说明)。0.1.x 系列已退役。v0.4.4 及更早在 0.1.5-rc.3 上以经典注册验证过；v0.4.5 的代际启发式曾误路由 0.1.5–0.1.6 经典线，v0.6.0 起改为结构探测。要点：
 
 - **投影与缓存**：自 0.1.2-rc 起由插件自行走消费者阶梯。0.2.x 的未播种会话走零 I/O 的 `cachedSnapshot` 行（0.1.7 前按显式截断、之后按 header 身份），否则 `readSession` + 同步 `coldSnapshot`；0.3+ 改用 `sessionProjections.getProjectionsFromCache`，缺行时通过 `sessionData.open(id, { mode: "read" })` + `getProjections(data)` 冷读，不再依赖已删除的缓存值门面。
 - **设置**：按结构探测两代。经典 `SettingsProvider`（`register` 参数 ≥ 2）写独立命名空间；0.1.7+ 寻址条目 id 并带版本守卫（过期写入 409）。宿主设置页直接消费 schemastery `Config`，字段级校验归宿主；插件自己的浮层设置页手工校验草稿，是有意的取舍。
